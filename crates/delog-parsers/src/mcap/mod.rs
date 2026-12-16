@@ -8,18 +8,16 @@
 //! payload (usually compressed inside chunks).
 //!
 //! One DeLOG topic is emitted per channel, named from the MCAP topic with `/`
-//! replaced by `.` so the browser groups families. Fields are the schema's
-//! top-level scalar properties (minus clock/descriptor metadata), fixed-size
-//! scalar arrays (`name[0]..name[N-1]`), and unwrapped valued objects
-//! (`{"value": …, "unit": …, "exponent": …}`), which also populate field
-//! `unit` and `multiplier` (`10^exponent`). Empty-object schemas (e.g. event or
-//! heartbeat channels) emit a single `event: Int64` column. Consecutive messages
-//! on the same channel with the same `log_time` are coalesced into one row.
+//! replaced by `.` so the browser groups families. JSON Schemas are flattened
+//! recursively (`a.b.c`, `a[i]`, `a[i].b`) with `$ref` resolution and no fields
+//! dropped by name. Empty-object schemas (e.g. event or heartbeat channels) emit
+//! a single `event: Int64` column. Every message emits one row (no coalescing).
 //! `log_time` (ns since the Unix epoch) becomes absolute µs, matching the tlog
 //! parser.
 //!
-//! Channels whose schema declares a base64 blob (embedded media) are skipped:
-//! they carry no scalar signals.
+//! Channels whose schema declares a base64 blob (embedded media) or whose
+//! encoding is not JSON + JSON Schema are skipped. A warning is emitted if a
+//! file yields no topics because every channel was skipped.
 
 mod json;
 
@@ -40,7 +38,7 @@ use mcap::sans_io::linear_reader::{LinearReadEvent, LinearReader};
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
-use self::json::{FieldDtype, FieldKind, FieldSpec, Scalar, WantedTarget, WrappedMeta};
+use self::json::{FieldDtype, Scalar, WantedNode};
 
 /// The 8-byte MCAP magic that opens and closes every file.
 const MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
@@ -132,97 +130,41 @@ impl EventTopic {
 
 /// One channel's column builders and the field set extracted from each payload.
 struct NumericTopic {
-    topic_name: String,
-    specs: Vec<FieldSpec>,
-    schema: Option<Arc<TopicSchema>>,
-    wanted: HashMap<String, WantedTarget>,
-    meta: Vec<WrappedMeta>,
+    schema: Arc<TopicSchema>,
+    wanted: WantedNode,
     scratch: Vec<Scalar>,
-    pending_ts: Option<TimestampUs>,
-    pending_row: Vec<Scalar>,
     cols: Vec<Col>,
     ts: Int64Builder,
     rows: usize,
 }
 
-enum RowOutcome {
-    Buffered,
-    Flushed { ts_us: TimestampUs, drift: bool },
+enum AppendOutcome {
+    Ok { drift: bool },
     BadJson,
 }
 
 impl NumericTopic {
-    fn ensure_schema(&mut self) -> Arc<TopicSchema> {
-        if let Some(schema) = &self.schema {
-            return Arc::clone(schema);
-        }
-        let mut field_schemas = Vec::with_capacity(self.specs.len());
-        for (spec, meta) in self.specs.iter().zip(&self.meta) {
-            let unit = meta.unit.as_deref();
-            let multiplier = meta
-                .exponent
-                .map(|exp| 10_f64.powi(exp.clamp(-300, 300) as i32))
-                .filter(|m| m.is_finite() && *m > 0.0)
-                .unwrap_or(1.0);
-            let field = FieldSchema::new(spec.key.clone(), dtype_of(spec.dtype), unit, multiplier)
-                .expect("scalar dtypes and non-empty names are always valid");
-            field_schemas.push(field);
-        }
-        let schema = Arc::new(
-            TopicSchema::new(self.topic_name.clone(), field_schemas)
-                .expect("sanitized unique topic name and unique field keys are always valid"),
-        );
-        self.schema = Some(Arc::clone(&schema));
-        schema
-    }
-
     fn take_batch(&mut self, source: SourceId) -> ParsedBatch {
-        let schema = self.ensure_schema();
         let timestamps = self.ts.finish();
         let columns: Vec<ArrayRef> = self.cols.iter_mut().map(Col::finish).collect();
         self.rows = 0;
-        ParsedBatch::new(source, schema, timestamps, columns)
+        ParsedBatch::new(source, Arc::clone(&self.schema), timestamps, columns)
     }
 
-    /// Flush the buffered `pending_row` (if any) into the column builders.
-    fn flush_pending(&mut self) -> Option<(TimestampUs, bool)> {
-        let ts_us = self.pending_ts.take()?;
+    /// Decode one payload and append one row into the column builders.
+    fn append(&mut self, ts_us: TimestampUs, data: &[u8]) -> AppendOutcome {
+        if json::read_fields(data, &self.wanted, &mut self.scratch).is_err() {
+            return AppendOutcome::BadJson;
+        }
         self.ts.append_value(ts_us);
         let mut drift = false;
-        for (col, scalar) in self.cols.iter_mut().zip(&mut self.pending_row) {
+        for (col, scalar) in self.cols.iter_mut().zip(&self.scratch) {
             if matches!(col.append(scalar), Appended::Drift) {
                 drift = true;
             }
-            *scalar = Scalar::Missing;
         }
         self.rows += 1;
-        Some((ts_us, drift))
-    }
-
-    /// Decode one payload and coalesce it with `pending_row` if `ts_us` matches
-    /// the previous message on this channel, otherwise flush the previous row.
-    fn append(&mut self, ts_us: TimestampUs, data: &[u8]) -> RowOutcome {
-        if json::read_fields(data, &self.wanted, &mut self.scratch, &mut self.meta).is_err() {
-            return RowOutcome::BadJson;
-        }
-        if self.pending_ts == Some(ts_us) {
-            for (dst, src) in self.pending_row.iter_mut().zip(&mut self.scratch) {
-                if !matches!(src, Scalar::Missing) {
-                    *dst = std::mem::replace(src, Scalar::Missing);
-                }
-            }
-            return RowOutcome::Buffered;
-        }
-        let flushed = self.flush_pending();
-        self.pending_ts = Some(ts_us);
-        std::mem::swap(&mut self.pending_row, &mut self.scratch);
-        match flushed {
-            Some((flushed_ts, drift)) => RowOutcome::Flushed {
-                ts_us: flushed_ts,
-                drift,
-            },
-            None => RowOutcome::Buffered,
-        }
+        AppendOutcome::Ok { drift }
     }
 }
 
@@ -312,6 +254,18 @@ impl<'a> Decoder<'a> {
         }
 
         self.finish();
+        if self.emitted_topics.is_empty()
+            && !self.plans.is_empty()
+            && self.plans.values().all(|p| matches!(p, ChannelPlan::Skipped))
+        {
+            self.diag(Diag::warning(
+                "mcap-no-topics",
+                format!(
+                    "no topics emitted; all {} channel(s) were skipped",
+                    self.plans.len()
+                ),
+            ));
+        }
         let summary = self.summary();
         self.sink.close_source(self.source, summary.clone());
         Ok(summary)
@@ -462,30 +416,24 @@ impl<'a> Decoder<'a> {
         }
 
         let name = self.unique_name(&sanitize_topic(topic));
-        let has_wrapped = plan.fields.iter().any(|f| f.kind == FieldKind::Wrapped);
-        let immediate_schema = if !has_wrapped {
-            let mut field_schemas = Vec::with_capacity(plan.fields.len());
-            for spec in &plan.fields {
-                let schema =
-                    FieldSchema::new(spec.key.clone(), dtype_of(spec.dtype), None::<String>, 1.0)
-                        .expect("scalar dtypes and non-empty names are always valid");
-                field_schemas.push(schema);
+        let mut field_schemas = Vec::with_capacity(plan.fields.len());
+        for spec in &plan.fields {
+            let schema =
+                FieldSchema::new(spec.key.clone(), dtype_of(spec.dtype), None::<String>, 1.0)
+                    .expect("scalar dtypes and non-empty names are always valid");
+            field_schemas.push(schema);
+        }
+        let schema = match TopicSchema::new(name, field_schemas) {
+            Ok(schema) => Arc::new(schema),
+            Err(error) => {
+                self.diag(Diag::warning(
+                    "mcap-bad-topic",
+                    format!("channel `{topic}`: {error}; skipped"),
+                ));
+                return ChannelPlan::Skipped;
             }
-            match TopicSchema::new(name.clone(), field_schemas) {
-                Ok(schema) => Some(Arc::new(schema)),
-                Err(error) => {
-                    self.diag(Diag::warning(
-                        "mcap-bad-topic",
-                        format!("channel `{topic}`: {error}; skipped"),
-                    ));
-                    return ChannelPlan::Skipped;
-                }
-            }
-        } else {
-            None
         };
 
-        let wanted = json::build_wanted(&plan.fields);
         let cols = plan
             .fields
             .iter()
@@ -493,14 +441,9 @@ impl<'a> Decoder<'a> {
             .collect();
         let len = plan.fields.len();
         ChannelPlan::Numeric(Box::new(NumericTopic {
-            topic_name: name,
-            specs: plan.fields,
-            schema: immediate_schema,
-            wanted,
-            meta: vec![WrappedMeta::default(); len],
+            schema,
+            wanted: plan.wanted,
             scratch: vec![Scalar::Missing; len],
-            pending_ts: None,
-            pending_row: vec![Scalar::Missing; len],
             cols,
             ts: Int64Builder::new(),
             rows: 0,
@@ -533,18 +476,18 @@ impl<'a> Decoder<'a> {
         let mut full = None;
         if let Some(ChannelPlan::Numeric(topic)) = self.plans.get_mut(&channel_id) {
             let res = topic.append(ts_us, data);
-            if matches!(res, RowOutcome::Flushed { .. }) && topic.rows >= BATCH_ROWS {
+            if matches!(res, AppendOutcome::Ok { .. }) && topic.rows >= BATCH_ROWS {
                 full = Some(topic.take_batch(source));
             }
             outcome = Some(res);
         }
 
         match outcome {
-            Some(RowOutcome::BadJson) => self.note_bad_json(),
-            Some(RowOutcome::Flushed { ts_us, drift }) => {
+            Some(AppendOutcome::BadJson) => self.note_bad_json(),
+            Some(AppendOutcome::Ok { drift }) => {
                 self.record_row(channel_id, ts_us, drift);
             }
-            Some(RowOutcome::Buffered) | None => {}
+            None => {}
         }
         if let Some(batch) = full {
             self.sink.submit(batch);
@@ -608,28 +551,20 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Flush pending rows and partial batches.
+    /// Flush partial batches.
     fn finish(&mut self) {
         let source = self.source;
         let ids: Vec<u16> = self.plans.keys().copied().collect();
         for id in ids {
-            let mut batch = None;
-            let mut flushed = None;
-            match self.plans.get_mut(&id) {
-                Some(ChannelPlan::Numeric(topic)) => {
-                    flushed = topic.flush_pending();
-                    if topic.rows > 0 {
-                        batch = Some(topic.take_batch(source));
-                    }
+            let batch = match self.plans.get_mut(&id) {
+                Some(ChannelPlan::Numeric(topic)) if topic.rows > 0 => {
+                    Some(topic.take_batch(source))
                 }
                 Some(ChannelPlan::Event(topic)) if topic.rows > 0 => {
-                    batch = Some(topic.take_batch(source));
+                    Some(topic.take_batch(source))
                 }
-                _ => {}
-            }
-            if let Some((ts_us, drift)) = flushed {
-                self.record_row(id, ts_us, drift);
-            }
+                _ => None,
+            };
             if let Some(batch) = batch {
                 self.sink.submit(batch);
             }
@@ -890,17 +825,35 @@ mod tests {
     }
 
     #[test]
-    fn valued_object_properties_become_scalar_fields_with_units_and_exponents() {
+    fn nested_objects_arrays_and_refs_flatten_to_plain_fields() {
         let bytes = build(|writer| {
-            let schema = br#"{"type":"object","properties":{
-                "speed":{"type":"object","properties":{
-                    "value":{"type":"number"},
-                    "unit":{"type":"string"},
-                    "exponent":{"type":"integer"}}},
-                "mode":{"type":"object","properties":{
-                    "value":{"type":"string"},
-                    "unit":{"type":"string"}}}
-            }}"#;
+            let schema = br##"{
+                "$defs": {
+                    "Val": {
+                        "type": "object",
+                        "properties": {
+                            "value": {"type": "number"},
+                            "unit": {"type": "string"},
+                            "exponent": {"type": "integer"}
+                        }
+                    }
+                },
+                "type": "object",
+                "properties": {
+                    "timestamp": {"type": "integer"},
+                    "speed": {"$ref": "#/$defs/Val"},
+                    "pts": {
+                        "type": "array",
+                        "maxItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"}
+                            }
+                        }
+                    }
+                }
+            }"##;
             let schema_id = writer
                 .add_schema("group", "jsonschema", schema)
                 .expect("schema");
@@ -912,9 +865,15 @@ mod tests {
                 channel,
                 0,
                 ns(1_000),
-                r#"{"speed":{"value":12.5,"unit":"meterPerSecond","exponent":-1},"mode":{"value":"auto","unit":"withoutUnit"}}"#,
+                r#"{"timestamp":42,"speed":{"value":12.5,"unit":"m/s","exponent":-1},"pts":[{"x":1.0},{"x":2.0}]}"#,
             );
-            write_message(writer, channel, 1, ns(2_000), r#"{"speed":{"value":3.0}}"#);
+            write_message(
+                writer,
+                channel,
+                1,
+                ns(2_000),
+                r#"{"speed":{"value":3.0}}"#,
+            );
         });
 
         let (summary, sink) = parse(bytes);
@@ -924,36 +883,39 @@ mod tests {
 
         let batch = &sink.batches[0];
         assert_eq!(batch.topic(), "GROUP.one");
-        let speed_field = batch.schema.field_by_name("speed").expect("speed field");
-        assert_eq!(speed_field.unit.as_deref(), Some("meterPerSecond"));
-        assert!((speed_field.multiplier - 0.1).abs() < 1e-12);
-        let mode_field = batch.schema.field_by_name("mode").expect("mode field");
-        assert_eq!(mode_field.unit, None);
-        assert_eq!(mode_field.multiplier, 1.0);
+        assert!(batch.schema.field_by_name("timestamp").is_some());
+        assert!(batch.schema.field_by_name("speed.value").is_some());
+        assert!(batch.schema.field_by_name("speed.unit").is_some());
+        assert!(batch.schema.field_by_name("speed.exponent").is_some());
+        assert!(batch.schema.field_by_name("pts[0].x").is_some());
+        assert!(batch.schema.field_by_name("pts[1].x").is_some());
 
         let column = |name: &str| {
-            let index = batch
-                .schema
-                .field_index(name)
-                .expect("field");
+            let index = batch.schema.field_index(name).expect("field");
             &batch.columns[index]
         };
-        let speed = column("speed")
+        let speed = column("speed.value")
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("float column");
         assert_eq!(speed.value(0), 12.5);
         assert_eq!(speed.value(1), 3.0);
-        let mode = column("mode")
+        let unit = column("speed.unit")
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("string column");
-        assert_eq!(mode.value(0), "auto");
-        assert!(mode.is_null(1));
+        assert_eq!(unit.value(0), "m/s");
+        assert!(unit.is_null(1));
+        let p0 = column("pts[0].x")
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float column");
+        assert_eq!(p0.value(0), 1.0);
+        assert!(p0.is_null(1));
     }
 
     #[test]
-    fn same_timestamp_messages_are_coalesced() {
+    fn same_timestamp_messages_emit_one_row_per_message() {
         let bytes = build(|writer| {
             let schema = br#"{"type":"object","properties":{
                 "a":{"type":"integer"},
@@ -971,8 +933,9 @@ mod tests {
         });
 
         let (summary, sink) = parse(bytes);
-        assert_eq!(summary.row_count, 2);
+        assert_eq!(summary.row_count, 3);
         let batch = &sink.batches[0];
+        assert_eq!(batch.timestamps.values(), &[1_000, 1_000, 2_000]);
         let a = batch.columns[batch.schema.field_index("a").unwrap()]
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -982,9 +945,36 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(a.value(0), 10);
-        assert_eq!(b.value(0), 20);
-        assert_eq!(a.value(1), 30);
-        assert!(b.is_null(1));
+        assert!(b.is_null(0));
+        assert!(a.is_null(1));
+        assert_eq!(b.value(1), 20);
+        assert_eq!(a.value(2), 30);
+        assert!(b.is_null(2));
+    }
+
+    #[test]
+    fn warns_when_every_channel_is_skipped() {
+        let bytes = build(|writer| {
+            let schema_id = writer
+                .add_schema("raw", "protobuf", b"syntax = \"proto3\";")
+                .expect("schema");
+            let channel = writer
+                .add_channel(schema_id, "/RAW", "protobuf", &BTreeMap::new())
+                .expect("channel");
+            write_message(writer, channel, 0, ns(1_000), "abc");
+        });
+
+        let (summary, sink) = parse(bytes);
+        assert_eq!(summary.topic_count, 0);
+        assert_eq!(summary.row_count, 0);
+        assert!(
+            sink.diags
+                .iter()
+                .any(|d| d.code == "mcap-no-topics"
+                    && matches!(d.severity, delog_core::diagnostics::Severity::Warning)),
+            "expected mcap-no-topics warning, got: {:?}",
+            sink.diags
+        );
     }
 
     #[test]

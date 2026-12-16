@@ -11,10 +11,10 @@ it in Python - both file parsers and analysis scripts - without recompiling.
 
 - **Multiple log formats** - PX4 ULog (`.ulg`), ArduPilot (`.BIN`), MAVLink
   telemetry logs (`.tlog`) from QGroundControl or Mission Planner, MCAP files
-  (`.mcap`), and Parquet files, with automatic format sniffing and a
-  manual-override picker. Structured DéLOG Parquet files open automatically;
-  generic Parquet files prompt for a timestamp field and unit. MCAP channels
-  become topics.
+  (`.mcap`, JSON-encoded channels), and Parquet files, with automatic format
+  sniffing and a manual-override picker. Structured DéLOG Parquet files open
+  automatically; generic Parquet files prompt for a timestamp field and unit.
+  JSON-encoded MCAP channels become topics.
 - **Live MAVLink telemetry** - stream from a vehicle over UDP, TCP, or serial through the
   same ingest path as files, and record incoming frames to a `.tlog`.
 - **Custom parsers** - add Python parsers for formats DéLOG doesn't ship, defining a single

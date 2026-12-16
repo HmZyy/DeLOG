@@ -1,14 +1,17 @@
 //! JSON-Schema channel definitions and streaming payload extraction.
 //!
-//! Each MCAP channel pairs a JSON Schema with JSON payloads. Top-level scalars
-//! become DeLOG fields; a property that is a valued object
-//! (`{"value": …, "unit": …, "exponent": …}`) contributes its `value` (plus
-//! observed `unit` and `exponent` metadata); fixed-size scalar arrays expand
-//! into `name[0]..name[N-1]`. Other nested objects/arrays and base64 blobs are
-//! skipped. Extraction streams the payload through `serde` into a preallocated
-//! scratch slice, so payloads are never materialized as `serde_json::Value` -
-//! which keeps large base64 blobs from allocating.
+//! Each MCAP channel pairs a JSON Schema with JSON payloads. Schemas are
+//! flattened recursively (`a.b.c`, `a[i]`, `a[i].b`) with local `$ref`
+//! resolution; fixed-size scalar/object/nested arrays expand up to
+//! [`MAX_ARRAY_LEN`]. Channels containing `contentEncoding: "base64"` are
+//! flagged as media and skipped.
+//!
+//! Extraction streams each payload through `serde` using a prebuilt
+//! [`WantedNode`] tree into a preallocated scratch slice, so payloads are never
+//! materialized as `serde_json::Value` — keeping large blobs and unknown
+//! properties from allocating.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -32,150 +35,182 @@ pub enum FieldDtype {
     Str,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldKind {
-    Scalar,
-    Wrapped,
-    ArrayElem,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldSpec {
     pub key: String,
     pub dtype: FieldDtype,
-    pub kind: FieldKind,
-    /// For [`FieldKind::ArrayElem`], the source JSON property name and element index.
-    pub array_source: Option<(String, usize)>,
 }
-
-/// Observed metadata for a wrapped field (`{"value": …, "unit": …, "exponent": …}`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WrappedMeta {
-    pub seen: bool,
-    pub unit: Option<String>,
-    pub exponent: Option<i64>,
-}
-
-/// Properties dropped as clock/descriptor metadata rather than signals; MCAP
-/// producers repeat them on every channel and they would bury the real signals.
-const DROPPED_FIELDS: &[&str] = &["rtc", "timestamp", "unit", "exponent"];
 
 /// Cap on fixed-size JSON array expansion so malformed or huge `maxItems`
 /// schemas cannot blow up the column count.
 const MAX_ARRAY_LEN: usize = 32;
 
+/// Streaming extraction plan mirroring the flattened [`FieldSpec`] list.
+#[derive(Debug, Clone)]
+pub enum WantedNode {
+    Scalar(usize),
+    Object(HashMap<String, WantedNode>),
+    Array(Vec<WantedNode>),
+}
+
 pub struct SchemaPlan {
     pub fields: Vec<FieldSpec>,
+    pub wanted: WantedNode,
     /// True when the schema declares a base64 blob, i.e. this is a media
     /// channel rather than a scalar-signal channel.
     pub is_media: bool,
 }
 
-/// How a top-level JSON key maps to slots in `out`.
-pub enum WantedTarget {
-    Scalar(usize),
-    Wrapped(usize),
-    Array { base_slot: usize, len: usize },
-}
-
-/// Derive the field list for a channel from its JSON Schema.
+/// Derive the flattened field list and streaming extraction tree for a channel
+/// from its JSON Schema.
 pub fn plan_schema(data: &[u8]) -> Result<SchemaPlan, String> {
     let root: Value =
         serde_json::from_slice(data).map_err(|error| format!("schema is not JSON: {error}"))?;
     let mut fields = Vec::new();
     let mut is_media = false;
-    if let Some(properties) = root.get("properties").and_then(Value::as_object) {
-        for (name, spec) in properties {
-            if spec.get("contentEncoding").and_then(Value::as_str) == Some("base64") {
-                is_media = true;
-                continue;
-            }
-            if DROPPED_FIELDS.contains(&name.as_str()) {
-                continue;
-            }
-            if let Some((dtype, wrapped)) = field_dtype(spec) {
-                fields.push(FieldSpec {
-                    key: name.clone(),
-                    dtype,
-                    kind: if wrapped {
-                        FieldKind::Wrapped
-                    } else {
-                        FieldKind::Scalar
-                    },
-                    array_source: None,
-                });
-            } else if let Some((dtype, len)) = array_dtype(spec) {
-                for index in 0..len {
-                    fields.push(FieldSpec {
-                        key: format!("{name}[{index}]"),
-                        dtype,
-                        kind: FieldKind::ArrayElem,
-                        array_source: Some((name.clone(), index)),
-                    });
-                }
-            }
+    let mut active_refs = Vec::new();
+    let wanted = flatten_root(&root, &mut active_refs, &mut fields, &mut is_media)
+        .unwrap_or_else(|| WantedNode::Object(HashMap::new()));
+    Ok(SchemaPlan {
+        fields,
+        wanted,
+        is_media,
+    })
+}
+
+fn flatten_root(
+    root: &Value,
+    active_refs: &mut Vec<String>,
+    fields: &mut Vec<FieldSpec>,
+    is_media: &mut bool,
+) -> Option<WantedNode> {
+    let (resolved, pushed) = resolve_node(root, root, active_refs)?;
+    let result = flatten_object(root, resolved, "", active_refs, fields, is_media);
+    active_refs.truncate(active_refs.len() - pushed);
+    result
+}
+
+/// Resolve chained local `$ref` pointers (`#/...` or `#`), returning the target
+/// node and the number of ref strings pushed onto `active_refs`. Returns `None`
+/// if a ref is external, missing, or cyclic.
+fn resolve_node<'a>(
+    root: &'a Value,
+    mut spec: &'a Value,
+    active_refs: &mut Vec<String>,
+) -> Option<(&'a Value, usize)> {
+    let mut pushed = 0;
+    while let Some(ref_str) = spec.get("$ref").and_then(Value::as_str) {
+        if !ref_str.starts_with('#') {
+            active_refs.truncate(active_refs.len() - pushed);
+            return None;
         }
-    }
-    Ok(SchemaPlan { fields, is_media })
-}
-
-/// Build the key-lookup map for [`read_fields`] from a [`SchemaPlan`]'s fields.
-pub fn build_wanted(fields: &[FieldSpec]) -> HashMap<String, WantedTarget> {
-    let mut wanted = HashMap::new();
-    let mut i = 0;
-    while i < fields.len() {
-        let spec = &fields[i];
-        match spec.kind {
-            FieldKind::Scalar => {
-                wanted.insert(spec.key.clone(), WantedTarget::Scalar(i));
-                i += 1;
-            }
-            FieldKind::Wrapped => {
-                wanted.insert(spec.key.clone(), WantedTarget::Wrapped(i));
-                i += 1;
-            }
-            FieldKind::ArrayElem => {
-                let Some((ref source_name, _)) = spec.array_source else {
-                    i += 1;
-                    continue;
-                };
-                let base_slot = i;
-                let mut len = 0;
-                while i < fields.len()
-                    && fields[i].kind == FieldKind::ArrayElem
-                    && fields[i]
-                        .array_source
-                        .as_ref()
-                        .is_some_and(|(n, _)| n == source_name)
-                {
-                    len += 1;
-                    i += 1;
-                }
-                wanted.insert(source_name.clone(), WantedTarget::Array { base_slot, len });
-            }
+        if active_refs.iter().any(|r| r == ref_str) {
+            active_refs.truncate(active_refs.len() - pushed);
+            return None;
         }
+        let pointer = &ref_str[1..];
+        let target = root.pointer(pointer)?;
+        active_refs.push(ref_str.to_owned());
+        pushed += 1;
+        spec = target;
     }
-    wanted
+    Some((spec, pushed))
 }
 
-/// Resolve a property to a scalar field, unwrapping a `{"value": …}` object
-/// envelope when the signal wraps its payload.
-fn field_dtype(spec: &Value) -> Option<(FieldDtype, bool)> {
-    if spec.get("type").and_then(Value::as_str) == Some("object") {
-        spec.get("properties")
-            .and_then(|properties| properties.get("value"))
-            .and_then(scalar_dtype)
-            .map(|dtype| (dtype, true))
-    } else {
-        scalar_dtype(spec).map(|dtype| (dtype, false))
-    }
+fn flatten_node(
+    root: &Value,
+    spec: &Value,
+    path: &str,
+    active_refs: &mut Vec<String>,
+    fields: &mut Vec<FieldSpec>,
+    is_media: &mut bool,
+) -> Option<WantedNode> {
+    let (spec, pushed) = resolve_node(root, spec, active_refs)?;
+    let out = flatten_resolved(root, spec, path, active_refs, fields, is_media);
+    active_refs.truncate(active_refs.len() - pushed);
+    out
 }
 
-/// Resolve a fixed-size scalar array property (`{"type": "array", "items": …, "maxItems": N}`).
-fn array_dtype(spec: &Value) -> Option<(FieldDtype, usize)> {
-    if spec.get("type").and_then(Value::as_str) != Some("array") {
+fn flatten_resolved(
+    root: &Value,
+    spec: &Value,
+    path: &str,
+    active_refs: &mut Vec<String>,
+    fields: &mut Vec<FieldSpec>,
+    is_media: &mut bool,
+) -> Option<WantedNode> {
+    if spec.get("contentEncoding").and_then(Value::as_str) == Some("base64") {
+        *is_media = true;
         return None;
     }
+
+    // Handle single non-null branch in `anyOf` / `oneOf` (e.g. nullable `$ref`
+    // or nullable scalar), or `allOf` with a single branch.
+    if spec.get("type").is_none()
+        && spec.get("properties").is_none()
+        && spec.get("items").is_none()
+        && let Some(sub) = unwrap_combinator(spec)
+    {
+        return flatten_node(root, sub, path, active_refs, fields, is_media);
+    }
+
+    if is_object_schema(spec) {
+        return flatten_object(root, spec, path, active_refs, fields, is_media);
+    }
+
+    if is_array_schema(spec) {
+        return flatten_array(root, spec, path, active_refs, fields, is_media);
+    }
+
+    if let Some(dtype) = scalar_dtype(spec) {
+        let slot = fields.len();
+        fields.push(FieldSpec {
+            key: path.to_owned(),
+            dtype,
+        });
+        return Some(WantedNode::Scalar(slot));
+    }
+
+    None
+}
+
+fn flatten_object(
+    root: &Value,
+    spec: &Value,
+    path: &str,
+    active_refs: &mut Vec<String>,
+    fields: &mut Vec<FieldSpec>,
+    is_media: &mut bool,
+) -> Option<WantedNode> {
+    let properties = spec.get("properties").and_then(Value::as_object)?;
+    let mut map = HashMap::new();
+    for (name, prop_spec) in properties {
+        let child_path = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{path}.{name}")
+        };
+        if let Some(child) =
+            flatten_node(root, prop_spec, &child_path, active_refs, fields, is_media)
+        {
+            map.insert(name.clone(), child);
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(WantedNode::Object(map))
+    }
+}
+
+fn flatten_array(
+    root: &Value,
+    spec: &Value,
+    path: &str,
+    active_refs: &mut Vec<String>,
+    fields: &mut Vec<FieldSpec>,
+    is_media: &mut bool,
+) -> Option<WantedNode> {
     let len = spec
         .get("maxItems")
         .or_else(|| spec.get("minItems"))
@@ -183,8 +218,57 @@ fn array_dtype(spec: &Value) -> Option<(FieldDtype, usize)> {
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| (1..=MAX_ARRAY_LEN).contains(&n))?;
     let items = spec.get("items")?;
-    let dtype = scalar_dtype(items)?;
-    Some((dtype, len))
+    let mut elems = Vec::with_capacity(len);
+    for index in 0..len {
+        let child_path = format!("{path}[{index}]");
+        let child = flatten_node(root, items, &child_path, active_refs, fields, is_media)?;
+        elems.push(child);
+    }
+    Some(WantedNode::Array(elems))
+}
+
+fn is_object_schema(spec: &Value) -> bool {
+    if schema_has_type(spec, "object") {
+        return true;
+    }
+    spec.get("type").is_none() && spec.get("properties").is_some()
+}
+
+fn is_array_schema(spec: &Value) -> bool {
+    if schema_has_type(spec, "array") {
+        return true;
+    }
+    spec.get("type").is_none() && spec.get("items").is_some()
+}
+
+fn schema_has_type(spec: &Value, target: &str) -> bool {
+    match spec.get("type") {
+        Some(Value::String(name)) => name == target,
+        Some(Value::Array(names)) => names.iter().any(|t| t.as_str() == Some(target)),
+        _ => false,
+    }
+}
+
+fn unwrap_combinator(spec: &Value) -> Option<&Value> {
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = spec.get(key).and_then(Value::as_array) {
+            let mut non_null = branches.iter().filter(|b| !is_null_schema(b));
+            let first = non_null.next()?;
+            if non_null.next().is_none() {
+                return Some(first);
+            }
+        }
+    }
+    if let Some(branches) = spec.get("allOf").and_then(Value::as_array)
+        && branches.len() == 1
+    {
+        return Some(&branches[0]);
+    }
+    None
+}
+
+fn is_null_schema(spec: &Value) -> bool {
+    spec.get("type").and_then(Value::as_str) == Some("null")
 }
 
 fn dtype_from_name(name: &str) -> Option<FieldDtype> {
@@ -213,49 +297,68 @@ fn scalar_dtype(spec: &Value) -> Option<FieldDtype> {
 /// Extract the wanted fields from one JSON payload into `out`, which is sized to
 /// the field list. Returns `Err` when the payload is not a JSON object. Slots
 /// with no matching property are left [`Scalar::Missing`].
-///
-/// For [`WantedTarget::Wrapped`] slots, if `meta[slot].seen` is false, `unit`
-/// and `exponent` are captured and `meta[slot].seen` is set to true.
-pub fn read_fields(
-    data: &[u8],
-    wanted: &HashMap<String, WantedTarget>,
-    out: &mut [Scalar],
-    meta: &mut [WrappedMeta],
-) -> Result<(), String> {
+pub fn read_fields(data: &[u8], wanted: &WantedNode, out: &mut [Scalar]) -> Result<(), String> {
     for slot in out.iter_mut() {
         *slot = Scalar::Missing;
     }
     let mut deserializer = serde_json::Deserializer::from_slice(data);
-    MessageSeed { wanted, out, meta }
+    let WantedNode::Object(map) = wanted else {
+        return Err("root schema is not an object".into());
+    };
+    ObjectSeed { wanted: map, out }
         .deserialize(&mut deserializer)
         .map_err(|error| error.to_string())
 }
 
-struct MessageSeed<'a> {
-    wanted: &'a HashMap<String, WantedTarget>,
+struct NodeSeed<'a> {
+    node: &'a WantedNode,
     out: &'a mut [Scalar],
-    meta: &'a mut [WrappedMeta],
 }
 
-impl<'de> DeserializeSeed<'de> for MessageSeed<'_> {
+impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_map(MessageVisitor {
+        match self.node {
+            WantedNode::Scalar(slot) => {
+                self.out[*slot] = deserializer.deserialize_any(ScalarVisitor)?;
+                Ok(())
+            }
+            WantedNode::Object(wanted) => deserializer.deserialize_any(NullableObjectVisitor {
+                wanted,
+                out: self.out,
+            }),
+            WantedNode::Array(elems) => deserializer.deserialize_any(NullableArrayVisitor {
+                elems,
+                out: self.out,
+            }),
+        }
+    }
+}
+
+/// Top-level object seed (rejects `null` and non-objects).
+struct ObjectSeed<'a> {
+    wanted: &'a HashMap<String, WantedNode>,
+    out: &'a mut [Scalar],
+}
+
+impl<'de> DeserializeSeed<'de> for ObjectSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(ObjectVisitor {
             wanted: self.wanted,
             out: self.out,
-            meta: self.meta,
         })
     }
 }
 
-struct MessageVisitor<'a> {
-    wanted: &'a HashMap<String, WantedTarget>,
+struct ObjectVisitor<'a> {
+    wanted: &'a HashMap<String, WantedNode>,
     out: &'a mut [Scalar],
-    meta: &'a mut [WrappedMeta],
 }
 
-impl<'de> Visitor<'de> for MessageVisitor<'_> {
+impl<'de> Visitor<'de> for ObjectVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,133 +366,83 @@ impl<'de> Visitor<'de> for MessageVisitor<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let MessageVisitor { wanted, out, meta } = self;
-        while let Some(key) = map.next_key::<&str>()? {
-            match wanted.get(key) {
-                Some(&WantedTarget::Scalar(index)) => {
-                    out[index] = map.next_value_seed(ScalarSeed)?;
-                }
-                Some(&WantedTarget::Wrapped(index)) => {
-                    let slot_meta = meta.get_mut(index);
-                    out[index] = map.next_value_seed(WrappedSeed { meta: slot_meta })?;
-                }
-                Some(&WantedTarget::Array { base_slot, len }) => {
-                    map.next_value_seed(ArraySeed {
-                        out: &mut out[base_slot..base_slot + len],
-                    })?;
-                }
-                None => {
-                    // Skips the value without allocating it (base64 blobs, nested
-                    // objects, unknown properties).
-                    map.next_value::<IgnoredAny>()?;
-                }
+        let ObjectVisitor { wanted, out } = self;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if let Some(node) = wanted.get(key.as_ref()) {
+                map.next_value_seed(NodeSeed { node, out })?;
+            } else {
+                // Skips the value without allocating it (base64 blobs,
+                // unbounded arrays, unknown properties).
+                map.next_value::<IgnoredAny>()?;
             }
         }
         Ok(())
     }
 }
 
-struct ArraySeed<'a> {
+struct NullableObjectVisitor<'a> {
+    wanted: &'a HashMap<String, WantedNode>,
     out: &'a mut [Scalar],
 }
 
-impl<'de> DeserializeSeed<'de> for ArraySeed<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_seq(ArrayVisitor { out: self.out })
-    }
-}
-
-struct ArrayVisitor<'a> {
-    out: &'a mut [Scalar],
-}
-
-impl<'de> Visitor<'de> for ArrayVisitor<'_> {
+impl<'de> Visitor<'de> for NullableObjectVisitor<'_> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON array of scalar values")
+        f.write_str("a JSON object or null")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        ObjectVisitor {
+            wanted: self.wanted,
+            out: self.out,
+        }
+        .visit_map(map)
+    }
+}
+
+struct NullableArrayVisitor<'a> {
+    elems: &'a [WantedNode],
+    out: &'a mut [Scalar],
+}
+
+impl<'de> Visitor<'de> for NullableArrayVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON array or null")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        for slot in self.out.iter_mut() {
-            match seq.next_element_seed(ScalarSeed)? {
-                Some(val) => *slot = val,
-                None => return Ok(()),
+        for node in self.elems {
+            if seq
+                .next_element_seed(NodeSeed {
+                    node,
+                    out: self.out,
+                })?
+                .is_none()
+            {
+                return Ok(());
             }
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
-    }
-}
-
-/// Reads the `value` of a `{"value": …, "unit": …, "exponent": …}` wrapper,
-/// capturing `unit` and `exponent` on the first observation and ignoring them
-/// afterwards. A wrapper without `value` stays [`Scalar::Missing`].
-struct WrappedSeed<'a> {
-    meta: Option<&'a mut WrappedMeta>,
-}
-
-impl<'de> DeserializeSeed<'de> for WrappedSeed<'_> {
-    type Value = Scalar;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Scalar, D::Error> {
-        deserializer.deserialize_map(WrappedVisitor { meta: self.meta })
-    }
-}
-
-struct WrappedVisitor<'a> {
-    meta: Option<&'a mut WrappedMeta>,
-}
-
-impl<'de> Visitor<'de> for WrappedVisitor<'_> {
-    type Value = Scalar;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a signal wrapper object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Scalar, A::Error> {
-        let mut value = Scalar::Missing;
-        let capture = self.meta.as_ref().is_some_and(|m| !m.seen);
-        let mut unit: Option<String> = None;
-        let mut exponent: Option<i64> = None;
-        while let Some(key) = map.next_key::<&str>()? {
-            if key == "value" {
-                value = map.next_value_seed(ScalarSeed)?;
-            } else if capture && key == "unit" {
-                if let Scalar::Str(s) = map.next_value_seed(ScalarSeed)? {
-                    if !s.is_empty() && s != "withoutUnit" {
-                        unit = Some(s);
-                    }
-                }
-            } else if capture && key == "exponent" {
-                if let Scalar::Int(e) = map.next_value_seed(ScalarSeed)? {
-                    exponent = Some(e);
-                }
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        if let Some(meta) = self.meta.as_deref_mut() {
-            if !meta.seen {
-                meta.unit = unit;
-                meta.exponent = exponent;
-                meta.seen = true;
-            }
-        }
-        Ok(value)
-    }
-}
-
-struct ScalarSeed;
-
-impl<'de> DeserializeSeed<'de> for ScalarSeed {
-    type Value = Scalar;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Scalar, D::Error> {
-        deserializer.deserialize_any(ScalarVisitor)
     }
 }
 
@@ -442,57 +495,110 @@ impl<'de> Visitor<'de> for ScalarVisitor {
 mod tests {
     use super::*;
 
-    fn spec(key: &str, dtype: FieldDtype) -> FieldSpec {
-        FieldSpec {
-            key: key.into(),
-            dtype,
-            kind: FieldKind::Scalar,
-            array_source: None,
-        }
-    }
-
     #[test]
-    fn plan_keeps_scalar_signals_and_drops_metadata() {
+    fn plan_keeps_all_scalar_fields_without_dropping_by_name() {
         let schema = br#"{"properties":{
             "rtc":{"type":"number"},
+            "timestamp":{"type":"integer"},
             "value":{"type":"integer"},
-            "unit":{"type":"string"}
+            "unit":{"type":"string"},
+            "exponent":{"type":"integer"}
         }}"#;
         let plan = plan_schema(schema).unwrap();
         let keys: Vec<&str> = plan.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["value"]);
-        assert_eq!(plan.fields[0].kind, FieldKind::Scalar);
+        assert_eq!(keys, ["exponent", "rtc", "timestamp", "unit", "value"]);
         assert!(!plan.is_media);
     }
 
     #[test]
-    fn plan_unwraps_valued_objects_and_keeps_other_objects_out() {
-        let schema = br#"{"properties":{
-            "speed":{"type":"object","properties":{
-                "value":{"type":"number"},
-                "unit":{"type":"string"},
-                "exponent":{"type":"integer"}}},
-            "mode":{"type":"object","properties":{
-                "value":{"type":"string"},
-                "unit":{"type":"string"}}},
-            "clock":{"type":"object","properties":{
-                "sec":{"type":"integer"},
-                "nsec":{"type":"integer"}}}
+    fn plan_flattens_nested_objects_and_arrays_recursively() {
+        let schema = br#"{"type":"object","properties":{
+            "a":{"type":"object","properties":{
+                "b":{"type":"object","properties":{
+                    "c":{"type":"number"}
+                }}
+            }},
+            "pts":{"type":"array","maxItems":2,"items":{
+                "type":"object","properties":{
+                    "x":{"type":"number"},
+                    "y":{"type":"integer"}
+                }
+            }},
+            "grid":{"type":"array","maxItems":2,"items":{
+                "type":"array","maxItems":2,"items":{"type":"integer"}
+            }}
         }}"#;
         let plan = plan_schema(schema).unwrap();
-        let mut fields: Vec<(&str, FieldDtype, FieldKind)> = plan
-            .fields
-            .iter()
-            .map(|f| (f.key.as_str(), f.dtype, f.kind))
-            .collect();
-        fields.sort_by_key(|f| f.0);
+        let keys: Vec<&str> = plan.fields.iter().map(|f| f.key.as_str()).collect();
         assert_eq!(
-            fields,
+            keys,
             [
-                ("mode", FieldDtype::Str, FieldKind::Wrapped),
-                ("speed", FieldDtype::Float, FieldKind::Wrapped)
+                "a.b.c",
+                "grid[0][0]",
+                "grid[0][1]",
+                "grid[1][0]",
+                "grid[1][1]",
+                "pts[0].x",
+                "pts[0].y",
+                "pts[1].x",
+                "pts[1].y",
             ]
         );
+    }
+
+    #[test]
+    fn plan_resolves_local_refs_and_handles_cycles() {
+        let schema = br##"{
+            "$defs": {
+                "Vec2": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"}
+                    }
+                },
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "next": {"$ref": "#/$defs/Node"}
+                    }
+                }
+            },
+            "type": "object",
+            "properties": {
+                "left": {"$ref": "#/$defs/Vec2"},
+                "right": {"$ref": "#/$defs/Vec2"},
+                "head": {"$ref": "#/$defs/Node"}
+            }
+        }"##;
+        let plan = plan_schema(schema).unwrap();
+        let keys: Vec<&str> = plan.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["head.id", "left.x", "left.y", "right.x", "right.y"]
+        );
+    }
+
+    #[test]
+    fn plan_unwraps_nullable_anyof_ref() {
+        let schema = br##"{
+            "$defs": {
+                "Vec2": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"}
+                    }
+                }
+            },
+            "type": "object",
+            "properties": {
+                "pos": {"anyOf": [{"$ref": "#/$defs/Vec2"}, {"type": "null"}]}
+            }
+        }"##;
+        let plan = plan_schema(schema).unwrap();
+        let keys: Vec<&str> = plan.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["pos.x"]);
     }
 
     #[test]
@@ -514,12 +620,11 @@ mod tests {
             "blob":{"type":["object","array"]}
         }}"#;
         let plan = plan_schema(schema).unwrap();
-        let mut fields: Vec<(&str, FieldDtype)> = plan
+        let fields: Vec<(&str, FieldDtype)> = plan
             .fields
             .iter()
             .map(|f| (f.key.as_str(), f.dtype))
             .collect();
-        fields.sort_by_key(|f| f.0);
         assert_eq!(
             fields,
             [("flag", FieldDtype::Bool), ("mixed", FieldDtype::Float)]
@@ -539,122 +644,69 @@ mod tests {
     }
 
     #[test]
-    fn read_fields_captures_wanted_scalars_and_skips_others() {
-        let specs = vec![
-            spec("value", FieldDtype::Int),
-            spec("name", FieldDtype::Str),
-            spec("missing", FieldDtype::Float),
-        ];
-        let map = build_wanted(&specs);
-        let mut out = vec![Scalar::Missing; specs.len()];
-        let mut meta = vec![WrappedMeta::default(); specs.len()];
+    fn read_fields_captures_nested_objects_and_arrays() {
+        let schema = br#"{"type":"object","properties":{
+            "a":{"type":"object","properties":{
+                "b":{"type":"number"}
+            }},
+            "pts":{"type":"array","maxItems":2,"items":{
+                "type":"object","properties":{
+                    "x":{"type":"integer"},
+                    "y":{"type":"integer"}
+                }
+            }},
+            "missing":{"type":"number"}
+        }}"#;
+        let plan = plan_schema(schema).unwrap();
+        let mut out = vec![Scalar::Missing; plan.fields.len()];
 
         read_fields(
-            br#"{"value":7,"name":"hi","blob":"AAAA","big":1e30}"#,
-            &map,
+            br#"{"a":{"b":1.5,"extra":{"deep":true}},"pts":[{"x":1,"y":2},{"x":3},{"x":9}],"blob":"AAAA"}"#,
+            &plan.wanted,
             &mut out,
-            &mut meta,
         )
         .unwrap();
 
-        assert_eq!(out[0], Scalar::Int(7));
-        assert_eq!(out[1], Scalar::Str("hi".into()));
-        assert_eq!(out[2], Scalar::Missing);
+        // Fields are sorted alphabetically: a.b, missing, pts[0].x, pts[0].y, pts[1].x, pts[1].y
+        assert_eq!(
+            out,
+            [
+                Scalar::Float(1.5),
+                Scalar::Missing,
+                Scalar::Int(1),
+                Scalar::Int(2),
+                Scalar::Int(3),
+                Scalar::Missing,
+            ]
+        );
+    }
+
+    #[test]
+    fn read_fields_treats_null_nested_objects_and_arrays_as_missing() {
+        let schema = br#"{"type":"object","properties":{
+            "a":{"type":"object","properties":{"b":{"type":"integer"}}},
+            "arr":{"type":"array","maxItems":2,"items":{"type":"integer"}}
+        }}"#;
+        let plan = plan_schema(schema).unwrap();
+        let mut out = vec![Scalar::Missing; plan.fields.len()];
+
+        read_fields(br#"{"a":null,"arr":null}"#, &plan.wanted, &mut out).unwrap();
+        assert_eq!(out, [Scalar::Missing, Scalar::Missing, Scalar::Missing]);
     }
 
     #[test]
     fn read_fields_rejects_non_objects() {
-        let map = HashMap::new();
+        let wanted = WantedNode::Object(HashMap::new());
         let mut out: Vec<Scalar> = Vec::new();
-        let mut meta: Vec<WrappedMeta> = Vec::new();
-        assert!(read_fields(b"[1,2,3]", &map, &mut out, &mut meta).is_err());
+        assert!(read_fields(b"[1,2,3]", &wanted, &mut out).is_err());
     }
 
     #[test]
     fn unsigned_values_beyond_i64_become_floats() {
-        let specs = vec![spec("big", FieldDtype::Int)];
-        let map = build_wanted(&specs);
-        let mut out = vec![Scalar::Missing; 1];
-        let mut meta = vec![WrappedMeta::default(); 1];
-        read_fields(br#"{"big":18446744073709551615}"#, &map, &mut out, &mut meta).unwrap();
-        assert!(matches!(out[0], Scalar::Float(_)));
-    }
-
-    #[test]
-    fn read_fields_unwraps_valued_objects_and_captures_unit_and_exponent() {
-        let specs = vec![
-            FieldSpec {
-                key: "speed".into(),
-                dtype: FieldDtype::Float,
-                kind: FieldKind::Wrapped,
-                array_source: None,
-            },
-            FieldSpec {
-                key: "mode".into(),
-                dtype: FieldDtype::Str,
-                kind: FieldKind::Wrapped,
-                array_source: None,
-            },
-            FieldSpec {
-                key: "gone".into(),
-                dtype: FieldDtype::Float,
-                kind: FieldKind::Wrapped,
-                array_source: None,
-            },
-        ];
-        let map = build_wanted(&specs);
-        let mut out = vec![Scalar::Missing; specs.len()];
-        let mut meta = vec![WrappedMeta::default(); specs.len()];
-
-        read_fields(
-            br#"{"speed":{"value":12.5,"unit":"m/s","exponent":-1},
-                 "mode":{"value":"auto","unit":"withoutUnit","exponent":0},
-                 "gone":{"unit":"V"}}"#,
-            &map,
-            &mut out,
-            &mut meta,
-        )
-        .unwrap();
-
-        assert_eq!(out[0], Scalar::Float(12.5));
-        assert_eq!(out[1], Scalar::Str("auto".into()));
-        assert_eq!(out[2], Scalar::Missing);
-        assert_eq!(meta[0].unit.as_deref(), Some("m/s"));
-        assert_eq!(meta[0].exponent, Some(-1));
-        assert_eq!(meta[1].unit, None);
-        assert_eq!(meta[1].exponent, Some(0));
-    }
-
-    #[test]
-    fn read_fields_expands_arrays() {
-        let schema = br#"{"properties":{"tag":{"type":"array","items":{"type":"integer"},"maxItems":3}}}"#;
+        let schema = br#"{"properties":{"big":{"type":"integer"}}}"#;
         let plan = plan_schema(schema).unwrap();
-        let map = build_wanted(&plan.fields);
-        let mut out = vec![Scalar::Missing; plan.fields.len()];
-        let mut meta = vec![WrappedMeta::default(); plan.fields.len()];
-
-        read_fields(br#"{"tag":[7,4,12,99]}"#, &map, &mut out, &mut meta).unwrap();
-        assert_eq!(out, [Scalar::Int(7), Scalar::Int(4), Scalar::Int(12)]);
-    }
-
-    #[test]
-    fn read_fields_treats_a_null_value_as_missing() {
-        let specs = vec![FieldSpec {
-            key: "speed".into(),
-            dtype: FieldDtype::Float,
-            kind: FieldKind::Wrapped,
-            array_source: None,
-        }];
-        let map = build_wanted(&specs);
         let mut out = vec![Scalar::Missing; 1];
-        let mut meta = vec![WrappedMeta::default(); 1];
-        read_fields(
-            br#"{"speed":{"value":null,"unit":"m/s"}}"#,
-            &map,
-            &mut out,
-            &mut meta,
-        )
-        .unwrap();
-        assert_eq!(out[0], Scalar::Missing);
+        read_fields(br#"{"big":18446744073709551615}"#, &plan.wanted, &mut out).unwrap();
+        assert!(matches!(out[0], Scalar::Float(_)));
     }
 }
