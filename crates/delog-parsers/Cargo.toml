@@ -12,6 +12,7 @@ delog-core = { workspace = true }
 delog-parquet-format = { workspace = true }
 arrow = { workspace = true }
 bytes = { workspace = true }
+csv = { workspace = true }
 mavlink = { workspace = true }
 mcap = { workspace = true }
 parquet = { workspace = true }

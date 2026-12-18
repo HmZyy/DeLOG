@@ -1,0 +1,189 @@
+use std::io::{self, Read};
+
+use ::csv::{ByteRecord, ReaderBuilder};
+
+use super::{CSV_DELIMITERS, CSV_PREVIEW_ROWS, CsvTimeUnit};
+
+const READ_STEP: usize = 64 * 1024;
+const READ_CAP: usize = 4 * 1024 * 1024;
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvPreview {
+    pub delimiter: u8,
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    raw: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CsvPreviewError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("file is empty")]
+    Empty,
+    #[error("header and sample rows exceed 4 MiB")]
+    HeaderTooLarge,
+}
+
+impl CsvPreview {
+    pub fn read(mut src: impl Read) -> Result<Self, CsvPreviewError> {
+        let mut raw = Vec::new();
+        let mut first = true;
+        loop {
+            let step = raw.len().max(READ_STEP);
+            let eof = fill(&mut src, &mut raw, step)?;
+            if first && raw.starts_with(BOM) {
+                raw.drain(..BOM.len());
+            }
+            first = false;
+            let delimiter = detect_delimiter(&raw, eof);
+            let (records, end) = split(&raw, delimiter, eof);
+            if eof || records.len() > CSV_PREVIEW_ROWS {
+                if records.is_empty() {
+                    return Err(CsvPreviewError::Empty);
+                }
+                raw.truncate(end);
+                return Ok(Self::from_records(delimiter, records, raw));
+            }
+            if raw.len() >= READ_CAP {
+                return Err(CsvPreviewError::HeaderTooLarge);
+            }
+        }
+    }
+
+    pub fn with_delimiter(&self, delimiter: u8) -> Self {
+        let (records, _) = split(&self.raw, delimiter, true);
+        Self::from_records(delimiter, records, self.raw.clone())
+    }
+
+    pub fn suggested_time(&self) -> Option<(usize, CsvTimeUnit)> {
+        let index = self.header.iter().position(|name| is_time_like(name))?;
+        let name = self.header[index].trim().to_ascii_lowercase();
+        let unit = unit_from_suffix(&name)
+            .or_else(|| {
+                self.rows
+                    .first()
+                    .and_then(|row| row.get(index))
+                    .and_then(|cell| unit_from_magnitude(cell))
+            })
+            .unwrap_or(CsvTimeUnit::Seconds);
+        Some((index, unit))
+    }
+
+    fn from_records(delimiter: u8, mut records: Vec<Vec<String>>, raw: Vec<u8>) -> Self {
+        let header = if records.is_empty() {
+            Vec::new()
+        } else {
+            records.remove(0)
+        };
+        Self {
+            delimiter,
+            header,
+            rows: records,
+            raw,
+        }
+    }
+}
+
+fn fill(src: &mut impl Read, raw: &mut Vec<u8>, step: usize) -> io::Result<bool> {
+    let start = raw.len();
+    raw.resize(start + step, 0);
+    let mut filled = start;
+    let eof = loop {
+        if filled == raw.len() {
+            break false;
+        }
+        match src.read(&mut raw[filled..]) {
+            Ok(0) => break true,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                raw.truncate(start);
+                return Err(error);
+            }
+        }
+    };
+    raw.truncate(filled);
+    Ok(eof)
+}
+
+fn split(raw: &[u8], delimiter: u8, eof: bool) -> (Vec<Vec<String>>, usize) {
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .from_reader(raw);
+    let mut record = ByteRecord::new();
+    let mut records = Vec::new();
+    let mut end = 0;
+    while records.len() <= CSV_PREVIEW_ROWS {
+        match reader.read_byte_record(&mut record) {
+            Ok(true) => {
+                let pos = reader.position().byte() as usize;
+                if !eof && pos >= raw.len() {
+                    break;
+                }
+                records.push(
+                    record
+                        .iter()
+                        .map(|field| String::from_utf8_lossy(field).into_owned())
+                        .collect(),
+                );
+                end = pos;
+            }
+            Ok(false) | Err(_) => break,
+        }
+    }
+    (records, end)
+}
+
+fn detect_delimiter(raw: &[u8], eof: bool) -> u8 {
+    let mut best = (b',', 1);
+    for delimiter in CSV_DELIMITERS {
+        let (records, _) = split(raw, delimiter, eof);
+        let Some(width) = records.first().map(Vec::len) else {
+            continue;
+        };
+        if width > best.1 && records.iter().all(|record| record.len() == width) {
+            best = (delimiter, width);
+        }
+    }
+    best.0
+}
+
+fn is_time_like(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name == "t" || name == "ts" || name.starts_with("time")
+}
+
+fn unit_from_suffix(name: &str) -> Option<CsvTimeUnit> {
+    let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
+    if ends(&["_ns", "_nsec"]) {
+        Some(CsvTimeUnit::Nanoseconds)
+    } else if ends(&["_us", "_usec"]) {
+        Some(CsvTimeUnit::Microseconds)
+    } else if ends(&["_ms", "_msec"]) {
+        Some(CsvTimeUnit::Milliseconds)
+    } else if ends(&["_s", "_sec"]) {
+        Some(CsvTimeUnit::Seconds)
+    } else {
+        None
+    }
+}
+
+fn unit_from_magnitude(cell: &str) -> Option<CsvTimeUnit> {
+    let value = cell.trim().parse::<f64>().ok()?.abs();
+    if !value.is_finite() {
+        return None;
+    }
+    Some(if value >= 1e17 {
+        CsvTimeUnit::Nanoseconds
+    } else if value >= 1e14 {
+        CsvTimeUnit::Microseconds
+    } else if value >= 1e11 {
+        CsvTimeUnit::Milliseconds
+    } else {
+        CsvTimeUnit::Seconds
+    })
+}
