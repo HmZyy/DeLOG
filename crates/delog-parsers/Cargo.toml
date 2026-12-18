@@ -33,3 +33,7 @@ tempfile = { workspace = true }
 [[bench]]
 name = "ulog"
 harness = false
+
+[[bench]]
+name = "csv"
+harness = false

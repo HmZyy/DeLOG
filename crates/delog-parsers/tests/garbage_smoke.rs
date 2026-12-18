@@ -14,7 +14,8 @@ use delog_core::ingest::{IngestSink, ParseSummary, ParsedBatch, SourceKind};
 use delog_core::parse_ctl::{CancelToken, ParseCtl};
 use delog_parsers::mavlink::{FrameDecoder, extract_fields};
 use delog_parsers::{
-    ArduPilotParser, LogParser, McapParser, ParquetParser, ParseError, TlogParser, ULogParser,
+    ArduPilotParser, CsvConfig, CsvParser, CsvTimeAxis, CsvTimeUnit, LogParser, McapParser,
+    ParquetParser, ParseError, TlogParser, ULogParser,
 };
 use parquet::arrow::ArrowWriter;
 
@@ -37,6 +38,12 @@ fn drive(parser: &dyn LogParser, data: &[u8]) {
     let _ = parser.parse(Box::new(Cursor::new(data.to_vec())), &mut sink, &ctl);
 }
 
+fn drive_labelled(parser: &dyn LogParser, data: &[u8]) {
+    let mut sink = NullSink;
+    let ctl = ParseCtl::new(CancelToken::new(), SourceId(0), data.len() as u64).with_label("smoke");
+    let _ = parser.parse(Box::new(Cursor::new(data.to_vec())), &mut sink, &ctl);
+}
+
 fn drive_all(data: &[u8]) {
     drive(&ArduPilotParser, data);
     drive(&ULogParser, data);
@@ -46,6 +53,24 @@ fn drive_all(data: &[u8]) {
 
     let mcap = McapParser;
     drive(&mcap, data);
+
+    drive_labelled(
+        &CsvParser::new(CsvConfig {
+            delimiter: b',',
+            time: CsvTimeAxis::Column {
+                index: 0,
+                unit: CsvTimeUnit::Seconds,
+            },
+        }),
+        data,
+    );
+    drive_labelled(
+        &CsvParser::new(CsvConfig {
+            delimiter: b';',
+            time: CsvTimeAxis::RowNumber,
+        }),
+        data,
+    );
 
     let mut decoder = FrameDecoder::new();
     decoder.push(data);
