@@ -159,3 +159,312 @@ fn oversized_header_is_an_error() {
     let result = CsvPreview::read(Cursor::new(bytes));
     assert!(matches!(result, Err(CsvPreviewError::HeaderTooLarge)));
 }
+
+mod parsing {
+    use std::io::Cursor;
+
+    use arrow::array::{Array, Float64Array, StringArray};
+    use arrow::datatypes::DataType;
+    use delog_core::diagnostics::Diag;
+    use delog_core::identity::SourceId;
+    use delog_core::ingest::ParseSummary;
+    use delog_core::parse_ctl::{CancelToken, ParseCtl};
+
+    use super::super::*;
+    use crate::parser::{LogParser, ParseError};
+    use crate::testing::RecordingSink;
+
+    fn column(index: usize, unit: CsvTimeUnit) -> CsvConfig {
+        CsvConfig {
+            delimiter: b',',
+            time: CsvTimeAxis::Column { index, unit },
+        }
+    }
+
+    fn rows() -> CsvConfig {
+        CsvConfig {
+            delimiter: b',',
+            time: CsvTimeAxis::RowNumber,
+        }
+    }
+
+    fn run_with(
+        config: CsvConfig,
+        bytes: &[u8],
+        cancel: CancelToken,
+    ) -> (Result<ParseSummary, ParseError>, RecordingSink) {
+        let ctl = ParseCtl::new(cancel, SourceId(4), bytes.len() as u64).with_label("flight");
+        let mut sink = RecordingSink::default();
+        let result =
+            CsvParser::new(config).parse(Box::new(Cursor::new(bytes.to_vec())), &mut sink, &ctl);
+        (result, sink)
+    }
+
+    fn run(config: CsvConfig, bytes: &[u8]) -> (Result<ParseSummary, ParseError>, RecordingSink) {
+        run_with(config, bytes, CancelToken::new())
+    }
+
+    fn timestamps(sink: &RecordingSink) -> Vec<i64> {
+        sink.batches
+            .iter()
+            .flat_map(|batch| batch.timestamps.values().iter().copied())
+            .collect()
+    }
+
+    fn field_names(sink: &RecordingSink) -> Vec<String> {
+        sink.batches[0]
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name.clone())
+            .collect()
+    }
+
+    fn floats(sink: &RecordingSink, name: &str) -> Vec<Option<f64>> {
+        let mut out = Vec::new();
+        for batch in &sink.batches {
+            let index = batch.schema.field_index(name).unwrap();
+            let array = batch.columns[index]
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            out.extend((0..array.len()).map(|i| array.is_valid(i).then(|| array.value(i))));
+        }
+        out
+    }
+
+    fn texts(sink: &RecordingSink, name: &str) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for batch in &sink.batches {
+            let index = batch.schema.field_index(name).unwrap();
+            let array = batch.columns[index]
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            out.extend(
+                (0..array.len()).map(|i| array.is_valid(i).then(|| array.value(i).to_owned())),
+            );
+        }
+        out
+    }
+
+    fn diags<'a>(sink: &'a RecordingSink, code: &str) -> Vec<&'a Diag> {
+        sink.diagnostics.iter().filter(|d| d.code == code).collect()
+    }
+
+    #[test]
+    fn numeric_columns_become_float_fields_on_the_time_axis() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Microseconds),
+            b"time_us,roll,pitch\n10,0.5,1\n20,0.6,2\n",
+        );
+        let summary = result.unwrap();
+        assert_eq!(sink.batches[0].topic(), "flight");
+        assert_eq!(field_names(&sink), ["roll", "pitch"]);
+        assert_eq!(sink.batches[0].schema.fields()[0].dtype, DataType::Float64);
+        assert_eq!(timestamps(&sink), [10, 20]);
+        assert_eq!(floats(&sink, "roll"), [Some(0.5), Some(0.6)]);
+        assert_eq!(summary.row_count, 2);
+        assert_eq!(sink.closed.as_ref().unwrap().row_count, 2);
+    }
+
+    #[test]
+    fn text_columns_become_utf8_fields() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"t,mode\n1,AUTO\n2,LOITER\n",
+        );
+        result.unwrap();
+        assert_eq!(sink.batches[0].schema.fields()[0].dtype, DataType::Utf8);
+        assert_eq!(
+            texts(&sink, "mode"),
+            [Some("AUTO".to_owned()), Some("LOITER".to_owned())]
+        );
+    }
+
+    #[test]
+    fn bad_cells_after_the_first_batch_become_nulls() {
+        let mut text = String::from("t,a\n");
+        for i in 0..CSV_BATCH_ROWS {
+            text.push_str(&format!("{i},{i}\n"));
+        }
+        text.push_str(&format!("{CSV_BATCH_ROWS},N/A\n"));
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+        result.unwrap();
+        let values = floats(&sink, "a");
+        assert_eq!(values.len(), CSV_BATCH_ROWS + 1);
+        assert_eq!(values[CSV_BATCH_ROWS], None);
+        let bad = diags(&sink, "csv-bad-cells");
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].message.contains("`a`: 1 "), "{}", bad[0].message);
+    }
+
+    #[test]
+    fn empty_cells_are_nulls() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a,m\n1,,x\n2,3,\n");
+        result.unwrap();
+        assert_eq!(floats(&sink, "a"), [None, Some(3.0)]);
+        assert_eq!(texts(&sink, "m"), [Some("x".to_owned()), None]);
+        assert!(diags(&sink, "csv-bad-cells").is_empty());
+    }
+
+    #[test]
+    fn short_rows_pad_and_long_rows_are_counted() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a,b\n1,2\n2,3,4,5\n");
+        result.unwrap();
+        assert_eq!(floats(&sink, "a"), [Some(2.0), Some(3.0)]);
+        assert_eq!(floats(&sink, "b"), [None, Some(4.0)]);
+        let long = diags(&sink, "csv-long-rows");
+        assert_eq!(long.len(), 1);
+        assert!(long[0].message.contains("1 row"), "{}", long[0].message);
+    }
+
+    #[test]
+    fn rows_with_unusable_timestamps_are_skipped() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a\n,1\nx,2\n3,4\n");
+        result.unwrap();
+        assert_eq!(timestamps(&sink), [3_000_000]);
+        assert_eq!(floats(&sink, "a"), [Some(4.0)]);
+        let skipped = diags(&sink, "csv-skipped-timestamps");
+        assert_eq!(skipped.len(), 1);
+        assert!(
+            skipped[0].message.contains("skipped 2 row(s)"),
+            "{}",
+            skipped[0].message
+        );
+    }
+
+    #[test]
+    fn row_number_axis_counts_seconds() {
+        let (result, sink) = run(rows(), b"a\n1\n2\n3\n");
+        result.unwrap();
+        assert_eq!(timestamps(&sink), [0, 1_000_000, 2_000_000]);
+    }
+
+    #[test]
+    fn duplicate_and_empty_headers_get_unique_names() {
+        let (result, sink) = run(rows(), b"a,,a,a\n1,2,3,4\n");
+        result.unwrap();
+        assert_eq!(field_names(&sink), ["a", "col1", "a_2", "a_3"]);
+    }
+
+    #[test]
+    fn header_names_are_trimmed_and_the_bom_dropped() {
+        let (result, sink) = run(rows(), "\u{FEFF} a , b\n1,2\n".as_bytes());
+        result.unwrap();
+        assert_eq!(field_names(&sink), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_unsorted_batch_is_sorted_with_values_aligned() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a\n3,30\n1,10\n2,20\n");
+        result.unwrap();
+        assert_eq!(timestamps(&sink), [1_000_000, 2_000_000, 3_000_000]);
+        assert_eq!(floats(&sink, "a"), [Some(10.0), Some(20.0), Some(30.0)]);
+        assert_eq!(diags(&sink, "csv-unsorted-batches").len(), 1);
+    }
+
+    #[test]
+    fn quoted_fields_keep_delimiters_and_newlines() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"t,note\n1,\"a,b\"\n2,\"x\ny\"\n",
+        );
+        result.unwrap();
+        assert_eq!(
+            texts(&sink, "note"),
+            [Some("a,b".to_owned()), Some("x\ny".to_owned())]
+        );
+    }
+
+    #[test]
+    fn uses_the_configured_delimiter() {
+        let config = CsvConfig {
+            delimiter: b';',
+            ..column(0, CsvTimeUnit::Seconds)
+        };
+        let (result, sink) = run(config, b"t;a\n1;2,5\n");
+        result.unwrap();
+        assert_eq!(texts(&sink, "a"), [Some("2,5".to_owned())]);
+    }
+
+    #[test]
+    fn header_only_file_is_a_setup_error() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a\n");
+        assert!(
+            matches!(result, Err(ParseError::Setup { .. })),
+            "{result:?}"
+        );
+        assert!(sink.batches.is_empty());
+        assert!(sink.closed.is_none());
+    }
+
+    #[test]
+    fn empty_file_is_a_setup_error() {
+        let (result, _) = run(rows(), b"");
+        assert!(
+            matches!(result, Err(ParseError::Setup { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn time_column_out_of_range_is_a_setup_error() {
+        let (result, _) = run(column(5, CsvTimeUnit::Seconds), b"t,a\n1,2\n");
+        match result {
+            Err(ParseError::Setup { detail }) => {
+                assert_eq!(detail, "timestamp column 5 is out of range for 2 columns")
+            }
+            other => panic!("expected setup error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cancellation_before_the_first_batch_is_setup_cancelled() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let (result, sink) = run_with(column(0, CsvTimeUnit::Seconds), b"t,a\n1,2\n", cancel);
+        assert!(
+            matches!(result, Err(ParseError::SetupCancelled)),
+            "{result:?}"
+        );
+        assert!(sink.batches.is_empty());
+    }
+
+    #[test]
+    fn cancellation_after_a_batch_keeps_it_and_closes_the_source() {
+        let mut text = String::from("t,a\n");
+        for i in 0..CSV_BATCH_ROWS * 3 {
+            text.push_str(&format!("{i},{i}\n"));
+        }
+        let cancel = CancelToken::new();
+        let ctl =
+            ParseCtl::new(cancel.clone(), SourceId(4), text.len() as u64).with_label("flight");
+        let mut sink = RecordingSink {
+            cancel_after_first: Some(cancel),
+            ..RecordingSink::default()
+        };
+        let result = CsvParser::new(column(0, CsvTimeUnit::Seconds)).parse(
+            Box::new(Cursor::new(text.into_bytes())),
+            &mut sink,
+            &ctl,
+        );
+        assert!(matches!(result, Err(ParseError::Cancelled)), "{result:?}");
+        assert_eq!(sink.batches.len(), 1);
+        assert!(sink.closed.is_some());
+    }
+
+    #[test]
+    fn progress_reaches_the_end_of_the_file() {
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), b"t,a\n1,2\n2,3\n");
+        result.unwrap();
+        assert_eq!(sink.progress.last().copied(), Some(1.0));
+    }
+
+    #[test]
+    fn csv_is_never_sniffed() {
+        let parser = CsvParser::new(rows());
+        assert_eq!(parser.name(), CSV_PARSER_NAME);
+        assert_eq!(parser.sniff(b"a,b\n1,2\n").score, 0);
+    }
+}

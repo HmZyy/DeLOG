@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, UInt32Array};
-use arrow::compute::{cast, filter, take};
+use arrow::array::{Array, ArrayRef, BooleanArray, Int64Array};
+use arrow::compute::{cast, filter};
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -12,6 +12,8 @@ use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::TimeRange;
 use delog_parquet_format::{FIELD_DESCRIPTION_KEY, FIELD_MULTIPLIER_KEY, FIELD_UNIT_KEY};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+
+use crate::batch_order::{is_sorted, sort_by_time};
 
 use super::{
     PARQUET_BATCH_ROWS, SeekChunkReader, cancellation_error, parquet_summary, parse_arrow_error,
@@ -208,36 +210,6 @@ fn value_array(batch: &RecordBatch, column: &ValueColumn) -> Result<ArrayRef, Ar
     }
 }
 
-fn is_sorted(timestamps: &Int64Array) -> bool {
-    timestamps
-        .values()
-        .windows(2)
-        .all(|pair| pair[0] <= pair[1])
-}
-
-fn sort_by_time(
-    timestamps: &Int64Array,
-    columns: &[ArrayRef],
-) -> Result<(Int64Array, Vec<ArrayRef>), ArrowError> {
-    let len = timestamps.len();
-    let mut indices: Vec<u32> = (0..len as u32).collect();
-
-    indices.sort_by_key(|&i| (timestamps.value(i as usize), i));
-
-    let indices = UInt32Array::from(indices);
-
-    let sorted = take(timestamps, &indices, None)?
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("take preserves Int64")
-        .clone();
-    let sorted_columns = columns
-        .iter()
-        .map(|column| take(column.as_ref(), &indices, None))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((sorted, sorted_columns))
-}
-
 pub(super) fn parse(
     reader: SeekChunkReader,
     metadata: ArrowReaderMetadata,
@@ -403,8 +375,9 @@ mod tests {
     use crate::parser::LogParser;
 
     use super::super::ParquetParser;
-    use super::super::testing::{RecordingSink, drive_parquet, parquet_bytes};
+    use super::super::testing::{drive_parquet, parquet_bytes};
     use super::*;
+    use crate::testing::RecordingSink;
 
     #[test]
     fn timestamp_micros_scales_each_declared_unit() {

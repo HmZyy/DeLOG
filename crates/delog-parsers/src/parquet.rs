@@ -183,9 +183,10 @@ mod tests {
         TopicManifest, VERSION_KEY, encode_schema,
     };
 
-    use super::testing::{RecordingSink, drive_parquet, parquet_bytes};
+    use super::testing::{drive_parquet, parquet_bytes};
     use super::*;
     use crate::parser::{LogParser, ParseError};
+    use crate::testing::RecordingSink;
 
     fn structured_fixture() -> (SchemaRef, RecordBatch) {
         let manifest = Manifest {
