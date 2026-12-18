@@ -75,6 +75,7 @@ pub struct CsvImportQueue {
     run_total: usize,
     arrived: usize,
     last_confirmed: Option<Remembered>,
+    failures: Vec<CsvImportEvent>,
     generation: u64,
     previews_tx: Sender<PreviewMessage>,
     previews: Receiver<PreviewMessage>,
@@ -96,6 +97,7 @@ impl CsvImportQueue {
             run_total: 0,
             arrived: 0,
             last_confirmed: None,
+            failures: Vec::new(),
             generation: 0,
             previews_tx,
             previews,
@@ -132,7 +134,10 @@ impl CsvImportQueue {
             if generation != self.generation {
                 continue;
             }
-            events.extend(self.accept_preview(path, result));
+            self.accept_preview(path, result);
+        }
+        if self.current.is_none() {
+            events.append(&mut self.failures);
         }
         events
     }
@@ -185,10 +190,10 @@ impl CsvImportQueue {
         &mut self,
         path: PathBuf,
         result: Result<CsvPreview, CsvPreviewError>,
-    ) -> Option<CsvImportEvent> {
+    ) {
         self.outstanding = self.outstanding.saturating_sub(1);
         self.arrived += 1;
-        let event = match result {
+        match result {
             Ok(preview) => {
                 self.pending.push_back(CsvImportDraft {
                     path,
@@ -198,17 +203,15 @@ impl CsvImportQueue {
                     position: self.arrived,
                     total: self.run_total,
                 });
-                None
             }
-            Err(error) => Some(CsvImportEvent::Failed {
+            Err(error) => self.failures.push(CsvImportEvent::Failed {
                 path,
                 error: error.to_string(),
             }),
-        };
+        }
         if self.current.is_none() {
             self.advance();
         }
-        event
     }
 
     fn advance(&mut self) {
