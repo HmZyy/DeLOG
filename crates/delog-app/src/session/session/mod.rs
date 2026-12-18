@@ -22,8 +22,8 @@ use delog_core::parse_ctl::{CancelToken, ParseCtl};
 use delog_core::snapshot::{DataStore, StoreSnapshot};
 use delog_parsers::mcap::SchemaProvider;
 use delog_parsers::{
-    ArduPilotParser, Detection, LogParser, McapParser, ParquetParser, ParseError, ParserRegistry,
-    SNIFF_HEAD_LEN, TlogParser, ULogParser,
+    ArduPilotParser, CsvConfig, CsvParser, Detection, LogParser, McapParser, ParquetParser,
+    ParseError, ParserRegistry, SNIFF_HEAD_LEN, TlogParser, ULogParser,
 };
 
 #[cfg(feature = "scripting")]
@@ -391,7 +391,41 @@ impl Session {
     /// Start parsing `path` on a worker thread. Returns immediately. A
     /// `parser_name` forces that parser instead of sniffing the file.
     pub fn open_path(&mut self, path: impl Into<PathBuf>, parser_name: Option<String>) {
-        let path = path.into();
+        self.spawn_load(
+            path.into(),
+            move |target, registry, sender, cancel, schemas| {
+                run_parse(
+                    target,
+                    registry,
+                    sender,
+                    cancel,
+                    parser_name.as_deref(),
+                    schemas,
+                )
+            },
+        );
+    }
+
+    pub fn open_csv(&mut self, path: impl Into<PathBuf>, config: CsvConfig) {
+        self.spawn_load(
+            path.into(),
+            move |target, _registry, sender, cancel, schemas| {
+                run_csv(target, sender, cancel, config, schemas)
+            },
+        );
+    }
+
+    fn spawn_load<F>(&mut self, path: PathBuf, job: F)
+    where
+        F: FnOnce(
+                &LoadTarget<'_>,
+                &ParserRegistry,
+                &IngestSender,
+                CancelToken,
+                &dyn SchemaProvider,
+            ) + Send
+            + 'static,
+    {
         let label = source_label(&path);
         let cancel = CancelToken::new();
         let sender = self.sender.clone();
@@ -409,18 +443,12 @@ impl Session {
                 {
                     // Wall-clock parse time for this file (`parse_total`).
                     let _t = metrics.scope("parse_total");
-                    run_parse(
-                        &LoadTarget {
-                            path: &path,
-                            label: &worker_label,
-                            recordings: &recordings,
-                        },
-                        &registry,
-                        &sender,
-                        worker_cancel,
-                        parser_name.as_deref(),
-                        schemas.as_ref(),
-                    );
+                    let target = LoadTarget {
+                        path: &path,
+                        label: &worker_label,
+                        recordings: &recordings,
+                    };
+                    job(&target, &registry, &sender, worker_cancel, schemas.as_ref());
                 }
                 ctx.request_repaint();
             })
@@ -517,16 +545,8 @@ fn run_parse(
 ) {
     let LoadTarget { path, label, .. } = *target;
     let mut sink = sender.file_sink();
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => {
-            sink.diagnostic(Diag::new(
-                Severity::Error,
-                "open-failed",
-                format!("{}: {err}", path.display()),
-            ));
-            return;
-        }
+    let Some(mut file) = open_file(path, &mut sink) else {
+        return;
     };
 
     if let Some(name) = forced {
@@ -577,6 +597,35 @@ fn run_parse(
     };
 
     run_with_parser(file, target, parser, sender, &mut sink, cancel, schemas);
+}
+
+fn run_csv(
+    target: &LoadTarget<'_>,
+    sender: &IngestSender,
+    cancel: CancelToken,
+    config: CsvConfig,
+    schemas: &dyn SchemaProvider,
+) {
+    let mut sink = sender.file_sink();
+    let Some(file) = open_file(target.path, &mut sink) else {
+        return;
+    };
+    let parser = Arc::new(CsvParser::new(config));
+    run_with_parser(file, target, parser, sender, &mut sink, cancel, schemas);
+}
+
+fn open_file(path: &Path, sink: &mut ChannelSink) -> Option<File> {
+    match File::open(path) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            sink.diagnostic(Diag::new(
+                Severity::Error,
+                "open-failed",
+                format!("{}: {err}", path.display()),
+            ));
+            None
+        }
+    }
 }
 
 fn run_with_parser(
