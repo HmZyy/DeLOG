@@ -55,6 +55,35 @@ struct Pending {
     last_ts: Option<i64>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct OrderingTally {
+    count: u64,
+    reported: u64,
+    max_step_back_us: i64,
+}
+
+impl OrderingTally {
+    fn record(&mut self, step_back_us: i64) -> bool {
+        self.count += 1;
+        self.max_step_back_us = self.max_step_back_us.max(step_back_us);
+        let due = is_report_threshold(self.count);
+        if due {
+            self.reported = self.count;
+        }
+        due
+    }
+
+    fn has_unreported(&self) -> bool {
+        self.count > self.reported
+    }
+}
+
+#[derive(Debug, Default)]
+struct OrderingTallies {
+    regressions: OrderingTally,
+    unsorted: OrderingTally,
+}
+
 struct SourceState {
     kind: SourceKind,
     seal_rows: usize,
@@ -69,6 +98,7 @@ pub struct Ingestor<O: IngestObserver> {
     sources: HashMap<SourceId, SourceState>,
     /// Highest timestamp seen per topic, for the cross-chunk regression check.
     topic_max_ts: HashMap<TopicId, i64>,
+    ordering: HashMap<TopicId, OrderingTallies>,
     observer: O,
     chunks_sealed: u64,
     rows_ingested: u64,
@@ -83,6 +113,7 @@ impl<O: IngestObserver> Ingestor<O> {
             stores: HashMap::new(),
             sources: HashMap::new(),
             topic_max_ts: HashMap::new(),
+            ordering: HashMap::new(),
             observer,
             chunks_sealed: 0,
             rows_ingested: 0,
@@ -140,6 +171,7 @@ impl<O: IngestObserver> Ingestor<O> {
             IngestMsg::Progress { source, frac } => self.observer.on_progress(source, frac),
             IngestMsg::CloseSource { source, summary } => {
                 self.flush_source(source);
+                self.summarize_ordering(source);
                 if !summary.source_meta.is_empty() {
                     self.identity
                         .set_source_metadata(source, summary.source_meta.clone());
@@ -267,13 +299,17 @@ impl<O: IngestObserver> Ingestor<O> {
         } else {
             match sort_batch(&batch.timestamps, &batch.columns) {
                 Ok(sorted) => {
-                    self.observer.on_diagnostic(
-                        Diag::warning(
-                            "unsorted-batch",
-                            format!("topic {topic_id:?}: reordered an unsorted batch"),
-                        )
-                        .with_source(source_id),
-                    );
+                    let tally = &mut self.ordering.entry(topic_id).or_default().unsorted;
+                    if tally.record(0) {
+                        let message = if tally.count == 1 {
+                            format!("topic {topic_id:?}: reordered an unsorted batch")
+                        } else {
+                            unsorted_summary(topic_id, tally)
+                        };
+                        self.observer.on_diagnostic(
+                            Diag::warning("unsorted-batch", message).with_source(source_id),
+                        );
+                    }
                     sorted
                 }
                 Err(err) => {
@@ -293,16 +329,21 @@ impl<O: IngestObserver> Ingestor<O> {
         if let Some(&prev_max) = self.topic_max_ts.get(&topic_id)
             && batch_first < prev_max
         {
-            self.observer.on_diagnostic(
-                Diag::warning(
-                    "timestamp-regression",
+            let tally = &mut self.ordering.entry(topic_id).or_default().regressions;
+            if tally.record(prev_max.saturating_sub(batch_first)) {
+                let message = if tally.count == 1 {
                     format!(
                         "topic {topic_id:?}: batch starts at {batch_first} µs, before previous max {prev_max} µs"
-                    ),
-                )
-                .with_source(source_id)
-                .at_time(batch_first),
-            );
+                    )
+                } else {
+                    regression_summary(topic_id, tally)
+                };
+                self.observer.on_diagnostic(
+                    Diag::warning("timestamp-regression", message)
+                        .with_source(source_id)
+                        .at_time(batch_first),
+                );
+            }
         }
         let max_ts = self.topic_max_ts.entry(topic_id).or_insert(i64::MIN);
         *max_ts = (*max_ts).max(batch_last);
@@ -423,6 +464,34 @@ impl<O: IngestObserver> Ingestor<O> {
         }
     }
 
+    fn summarize_ordering(&mut self, source: SourceId) {
+        let Some(state) = self.sources.get(&source) else {
+            return;
+        };
+        let mut topics: Vec<TopicId> = state.topics.values().copied().collect();
+        topics.sort_unstable();
+        for topic in topics {
+            let Some(tallies) = self.ordering.remove(&topic) else {
+                continue;
+            };
+            if tallies.unsorted.has_unreported() {
+                self.observer.on_diagnostic(
+                    Diag::warning("unsorted-batch", unsorted_summary(topic, &tallies.unsorted))
+                        .with_source(source),
+                );
+            }
+            if tallies.regressions.has_unreported() {
+                self.observer.on_diagnostic(
+                    Diag::warning(
+                        "timestamp-regression",
+                        regression_summary(topic, &tallies.regressions),
+                    )
+                    .with_source(source),
+                );
+            }
+        }
+    }
+
     fn remove_source(&mut self, source: SourceId) {
         // Flush pending rows first so the seal path does not race the drop.
         self.flush_source(source);
@@ -432,6 +501,7 @@ impl<O: IngestObserver> Ingestor<O> {
         for topic in &removed.topics {
             self.stores.remove(topic);
             self.topic_max_ts.remove(topic);
+            self.ordering.remove(topic);
         }
         self.sources.remove(&source);
         self.publish();
@@ -491,6 +561,28 @@ impl<O: IngestObserver> Ingestor<O> {
         self.store.publish(snapshot).map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn is_report_threshold(count: u64) -> bool {
+    let mut n = count;
+    while n >= 10 && n.is_multiple_of(10) {
+        n /= 10;
+    }
+    n == 1
+}
+
+fn unsorted_summary(topic: TopicId, tally: &OrderingTally) -> String {
+    format!(
+        "topic {topic:?}: reordered {} unsorted batches",
+        tally.count
+    )
+}
+
+fn regression_summary(topic: TopicId, tally: &OrderingTally) -> String {
+    format!(
+        "topic {topic:?}: {} batches started before the previous max (largest step back {} µs)",
+        tally.count, tally.max_step_back_us
+    )
 }
 
 fn is_sorted(timestamps: &Int64Array) -> bool {
@@ -906,6 +998,74 @@ mod tests {
             .find(|d| d.code == "timestamp-regression")
             .expect("regression diagnostic emitted");
         assert_eq!(regression.time_us, Some(150));
+    }
+
+    fn codes<'a>(diags: &'a [Diag], code: &str) -> Vec<&'a Diag> {
+        diags.iter().filter(|d| d.code == code).collect()
+    }
+
+    #[test]
+    fn regression_warnings_are_bounded_per_topic() {
+        let mut recorder = Recorder::default();
+        let before_close;
+        {
+            let mut ing = Ingestor::new(&mut recorder);
+            let source = open_with(&mut ing, "flight.csv", SourceKind::File);
+            for step in 0..1_000 {
+                ing.process(IngestMsg::Batch(batch(source, "GPS", &[10_000 - step])));
+            }
+            before_close = ing.observer.diags.len();
+            ing.process(IngestMsg::CloseSource {
+                source,
+                summary: ParseSummary::default(),
+            });
+        }
+        assert_eq!(before_close, 3);
+        let regressions = codes(&recorder.diags, "timestamp-regression");
+        assert_eq!(regressions.len(), 4);
+        assert!(
+            regressions[3].message.contains("999 batches"),
+            "{}",
+            regressions[3].message
+        );
+    }
+
+    #[test]
+    fn unsorted_warnings_are_bounded_per_topic() {
+        let mut recorder = Recorder::default();
+        let before_close;
+        {
+            let mut ing = Ingestor::new(&mut recorder);
+            let source = open_with(&mut ing, "flight.csv", SourceKind::File);
+            for b in 0..50 {
+                ing.process(IngestMsg::Batch(batch(
+                    source,
+                    "GPS",
+                    &[b * 10 + 3, b * 10 + 1, b * 10 + 2],
+                )));
+            }
+            before_close = codes(&ing.observer.diags, "unsorted-batch").len();
+            ing.process(IngestMsg::CloseSource {
+                source,
+                summary: ParseSummary::default(),
+            });
+        }
+        assert_eq!(before_close, 2);
+        assert_eq!(codes(&recorder.diags, "unsorted-batch").len(), 3);
+    }
+
+    #[test]
+    fn removed_source_emits_no_ordering_summary() {
+        let mut recorder = Recorder::default();
+        {
+            let mut ing = Ingestor::new(&mut recorder);
+            let source = open_with(&mut ing, "flight.csv", SourceKind::File);
+            for step in 0..21 {
+                ing.process(IngestMsg::Batch(batch(source, "GPS", &[1_000 - step])));
+            }
+            ing.process(IngestMsg::RemoveSource { source });
+        }
+        assert_eq!(codes(&recorder.diags, "timestamp-regression").len(), 2);
     }
 
     #[test]
