@@ -17,7 +17,7 @@ fn queue_with(files: &[(&str, &[u8])]) -> CsvImportQueue {
     let mut queue = CsvImportQueue::new();
     queue.reserve(files.len());
     for (name, bytes) in files {
-        assert_eq!(queue.accept_preview(path(name), Ok(preview(bytes))), None);
+        queue.accept_preview(path(name), Ok(preview(bytes)));
     }
     queue
 }
@@ -144,17 +144,35 @@ fn skip_remaining_ignores_previews_still_in_flight() {
 fn an_unreadable_file_is_reported_and_skipped() {
     let mut queue = CsvImportQueue::new();
     queue.reserve(2);
-    let event = queue.accept_preview(path("a"), Err(CsvPreviewError::Empty));
+    queue.accept_preview(path("a"), Err(CsvPreviewError::Empty));
     assert_eq!(
-        event,
-        Some(CsvImportEvent::Failed {
+        queue.poll(),
+        [CsvImportEvent::Failed {
             path: path("a"),
             error: "file is empty".to_owned(),
-        })
+        }]
     );
     assert!(queue.current_mut().is_none());
     queue.accept_preview(path("b"), Ok(preview(b"t,x\n1,2\n")));
     assert_eq!(position(&mut queue), Some((2, 2)));
+}
+
+#[test]
+fn a_failure_waits_until_no_draft_is_showing() {
+    let mut queue = CsvImportQueue::new();
+    queue.reserve(2);
+    queue.accept_preview(path("a"), Ok(preview(b"t,x\n1,2\n")));
+    queue.accept_preview(path("b"), Err(CsvPreviewError::Empty));
+    assert_eq!(queue.poll(), []);
+    queue.skip();
+    assert_eq!(
+        queue.poll(),
+        [CsvImportEvent::Failed {
+            path: path("b"),
+            error: "file is empty".to_owned(),
+        }]
+    );
+    assert_eq!(queue.poll(), []);
 }
 
 #[test]
