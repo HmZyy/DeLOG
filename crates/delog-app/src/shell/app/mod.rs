@@ -493,6 +493,7 @@ pub struct DelogApp {
     exported_kml: mpsc::Receiver<Result<String, String>>,
     exported_kml_tx: mpsc::Sender<Result<String, String>>,
     message_popups: Vec<crate::ui::message_popup::MessagePopup>,
+    csv_import: crate::ingest::csv_import::CsvImportQueue,
     exported_profiling: mpsc::Receiver<ProfilingExportResult>,
     exported_profiling_tx: mpsc::Sender<ProfilingExportResult>,
     data_export: crate::export::data_export::DataExportState,
@@ -662,6 +663,7 @@ impl DelogApp {
             exported_kml,
             exported_kml_tx,
             message_popups: Vec::new(),
+            csv_import: crate::ingest::csv_import::CsvImportQueue::new(),
             exported_profiling,
             exported_profiling_tx,
             data_export: crate::export::data_export::DataExportState::default(),
@@ -818,6 +820,7 @@ impl DelogApp {
                             "Flight logs",
                             &[
                                 "bin", "BIN", "ulg", "ulog", "tlog", "parquet", "mcap", "MCAP",
+                                "csv", "CSV",
                             ],
                         )
                         .add_filter("All files", &["*"])
@@ -831,10 +834,33 @@ impl DelogApp {
             .expect("spawn file dialog thread");
     }
 
-    fn handle_picked_files(&mut self) {
+    fn handle_picked_files(&mut self, ctx: &egui::Context) {
         while let Ok(picked) = self.picked_files.try_recv() {
-            for path in picked.paths {
+            let (csv, others) = split_csv_paths(picked.paths, picked.parser.as_deref());
+            self.csv_import.enqueue(csv, ctx);
+            for path in others {
                 self.session.open_path(path, picked.parser.clone());
+            }
+        }
+        for event in self.csv_import.poll() {
+            self.handle_csv_import_event(event);
+        }
+    }
+
+    fn handle_csv_import_event(&mut self, event: crate::ingest::csv_import::CsvImportEvent) {
+        use crate::ingest::csv_import::CsvImportEvent;
+        match event {
+            CsvImportEvent::Load { path, config } => self.session.open_csv(path, config),
+            CsvImportEvent::Failed { path, error } => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.message_popups
+                    .push(crate::ui::message_popup::MessagePopup::error(
+                        "Open CSV",
+                        format!("{name}: {error}"),
+                    ));
             }
         }
     }
@@ -1967,6 +1993,7 @@ impl DelogApp {
             self.session
                 .parser_names()
                 .into_iter()
+                .chain([delog_parsers::CSV_PARSER_NAME])
                 .eq(BUILT_IN_PARSER_PRESENTATIONS.iter().map(|(name, _)| *name))
         );
         let mut dynamic = Vec::new();
@@ -3054,7 +3081,7 @@ impl eframe::App for DelogApp {
         // none of it inside a panel scope. `ui_prelude` captures this block so
         // `frame_total − Σ(ui_*)` no longer hides it as an unattributed gap.
         let ui_prelude_timer = self.session.metrics().scope("ui_prelude");
-        self.handle_picked_files();
+        self.handle_picked_files(ui.ctx());
         self.handle_layout_io_results();
         #[cfg(feature = "scripting")]
         let parser_task_active = self.scripts.is_parser_running();
@@ -5027,7 +5054,22 @@ const BUILT_IN_PARSER_PRESENTATIONS: &[(&str, &str)] = &[
     ("tlog", "MAVLink"),
     ("parquet", "Parquet"),
     ("mcap", "MCAP"),
+    (delog_parsers::CSV_PARSER_NAME, "CSV"),
 ];
+
+fn split_csv_paths(
+    paths: Vec<std::path::PathBuf>,
+    parser: Option<&str>,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    match parser {
+        Some(name) if name == delog_parsers::CSV_PARSER_NAME => (paths, Vec::new()),
+        Some(_) => (Vec::new(), paths),
+        None => paths.into_iter().partition(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
+        }),
+    }
+}
 
 fn parser_label(name: &str) -> &str {
     BUILT_IN_PARSER_PRESENTATIONS

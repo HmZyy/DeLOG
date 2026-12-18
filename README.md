@@ -11,7 +11,8 @@ it in Python - both file parsers and analysis scripts - without recompiling.
 
 - **Multiple log formats** - PX4 ULog (`.ulg`), ArduPilot (`.BIN`), MAVLink
   telemetry logs (`.tlog`) from QGroundControl or Mission Planner, MCAP files
-  (`.mcap`, JSON-encoded channels), and Parquet files, with automatic format
+  (`.mcap`, JSON-encoded channels), Parquet files, and CSV files (`.csv`, which
+  ask for the timestamp column and unit before loading), with automatic format
   sniffing and a manual-override picker. Structured DéLOG Parquet files open
   automatically; generic Parquet files prompt for a timestamp field and unit.
   JSON-encoded MCAP channels become topics.
