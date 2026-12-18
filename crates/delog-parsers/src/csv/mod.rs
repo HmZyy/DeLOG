@@ -1,6 +1,3 @@
-//! CSV files: a header-and-samples preview for choosing the time axis, and a
-//! streaming parser driven by the chosen [`CsvConfig`].
-
 mod parse;
 mod preview;
 mod time;

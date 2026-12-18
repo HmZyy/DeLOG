@@ -19,8 +19,8 @@ use delog_core::metrics::MetricsRegistry;
 use delog_core::parse_ctl::{CancelToken, ParseCtl};
 use delog_core::snapshot::{DataStore, StoreSnapshot};
 use delog_parsers::{
-    ArduPilotParser, Detection, LogParser, McapParser, ParquetParser, ParseError, ParserRegistry,
-    SNIFF_HEAD_LEN, TlogParser, ULogParser,
+    ArduPilotParser, CsvConfig, CsvParser, Detection, LogParser, McapParser, ParquetParser,
+    ParseError, ParserRegistry, SNIFF_HEAD_LEN, TlogParser, ULogParser,
 };
 
 #[cfg(feature = "scripting")]
@@ -367,7 +367,31 @@ impl Session {
     /// Start parsing `path` on a worker thread. Returns immediately. A
     /// `parser_name` forces that parser instead of sniffing the file.
     pub fn open_path(&mut self, path: impl Into<PathBuf>, parser_name: Option<String>) {
-        let path = path.into();
+        self.spawn_load(path.into(), move |path, label, registry, sender, cancel| {
+            run_parse(
+                path,
+                label,
+                registry,
+                sender,
+                cancel,
+                parser_name.as_deref(),
+            )
+        });
+    }
+
+    pub fn open_csv(&mut self, path: impl Into<PathBuf>, config: CsvConfig) {
+        self.spawn_load(
+            path.into(),
+            move |path, label, _registry, sender, cancel| {
+                run_csv(path, label, sender, cancel, config)
+            },
+        );
+    }
+
+    fn spawn_load<F>(&mut self, path: PathBuf, job: F)
+    where
+        F: FnOnce(&Path, &str, &ParserRegistry, &IngestSender, CancelToken) + Send + 'static,
+    {
         let label = source_label(&path);
         let cancel = CancelToken::new();
         let sender = self.sender.clone();
@@ -383,14 +407,7 @@ impl Session {
                 {
                     // Wall-clock parse time for this file (`parse_total`).
                     let _t = metrics.scope("parse_total");
-                    run_parse(
-                        &path,
-                        &worker_label,
-                        &registry,
-                        &sender,
-                        worker_cancel,
-                        parser_name.as_deref(),
-                    );
+                    job(&path, &worker_label, &registry, &sender, worker_cancel);
                 }
                 ctx.request_repaint();
             })
@@ -482,18 +499,9 @@ fn run_parse(
     forced: Option<&str>,
 ) {
     let mut sink = sender.file_sink();
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(err) => {
-            sink.diagnostic(Diag::new(
-                Severity::Error,
-                "open-failed",
-                format!("{}: {err}", path.display()),
-            ));
-            return;
-        }
+    let Some((mut file, total)) = open_file(path, &mut sink) else {
+        return;
     };
-    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
 
     if let Some(name) = forced {
         let Some(parser) = registry.by_name(name) else {
@@ -543,6 +551,38 @@ fn run_parse(
     };
 
     run_with_parser(file, label, parser, sender, &mut sink, cancel, total);
+}
+
+fn run_csv(
+    path: &Path,
+    label: &str,
+    sender: &IngestSender,
+    cancel: CancelToken,
+    config: CsvConfig,
+) {
+    let mut sink = sender.file_sink();
+    let Some((file, total)) = open_file(path, &mut sink) else {
+        return;
+    };
+    let parser = Arc::new(CsvParser::new(config));
+    run_with_parser(file, label, parser, sender, &mut sink, cancel, total);
+}
+
+fn open_file(path: &Path, sink: &mut ChannelSink) -> Option<(File, u64)> {
+    match File::open(path) {
+        Ok(file) => {
+            let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+            Some((file, total))
+        }
+        Err(err) => {
+            sink.diagnostic(Diag::new(
+                Severity::Error,
+                "open-failed",
+                format!("{}: {err}", path.display()),
+            ));
+            None
+        }
+    }
 }
 
 fn run_with_parser(
