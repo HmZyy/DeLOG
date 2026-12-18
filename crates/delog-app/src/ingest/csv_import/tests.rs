@@ -295,7 +295,7 @@ mod dialog {
         assert_eq!(check.tone, CheckTone::Bad);
         assert_eq!(
             check.text,
-            "No readable times in this column — pick another column or number the rows"
+            "No readable times in the sample rows — check the column and unit; rows without a time are skipped"
         );
     }
 
@@ -394,11 +394,13 @@ mod dialog {
     }
 
     #[test]
-    fn enter_does_not_load_a_column_without_readable_times() {
-        let mut queue = queue_with(&[("a", b"name,x\nalpha,1\nbeta,2\n")]);
+    fn a_column_without_readable_sample_times_can_still_load() {
+        let mut queue = queue_with(&[("a", b"gps_time,x\n,1\n,2\n")]);
         queue.current_mut().unwrap().choice = Some(CsvTimeChoice::Column(0));
-        assert_eq!(frame(&mut queue, press(egui::Key::Enter)), None);
-        assert_eq!(queue.current_mut().unwrap().path, path("a"));
+        assert!(matches!(
+            frame(&mut queue, press(egui::Key::Enter)),
+            Some(CsvImportEvent::Load { .. })
+        ));
     }
 
     #[test]
