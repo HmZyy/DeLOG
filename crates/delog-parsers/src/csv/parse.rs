@@ -57,7 +57,7 @@ impl LogParser for CsvParser {
         if !reader.read_byte_record(&mut header).map_err(setup_error)? {
             return Err(no_data_rows());
         }
-        let time_index = time_index(self.config.time, header.len())?;
+        check_time_column(self.config.time, header.len())?;
 
         let mut first = Vec::new();
         let mut record = ByteRecord::new();
@@ -73,7 +73,7 @@ impl LogParser for CsvParser {
             return Err(ParseError::SetupCancelled);
         }
 
-        let columns = plan_columns(&header, time_index, &first);
+        let columns = plan_columns(&header, self.config.time, &first);
         let schema = topic_schema(ctl.label(), &columns)?;
         let mut run = CsvRun {
             ctl,
@@ -379,21 +379,32 @@ fn open_reader(src: Box<dyn ReadSeek>, delimiter: u8) -> io::Result<(CsvReader, 
     Ok((reader, skipped))
 }
 
-fn time_index(time: CsvTimeAxis, width: usize) -> Result<Option<usize>, ParseError> {
+fn check_time_column(time: CsvTimeAxis, width: usize) -> Result<(), ParseError> {
     match time {
         CsvTimeAxis::Column { index, .. } if index >= width => Err(ParseError::Setup {
             detail: format!("timestamp column {index} is out of range for {width} columns"),
         }),
-        CsvTimeAxis::Column { index, .. } => Ok(Some(index)),
-        CsvTimeAxis::RowNumber => Ok(None),
+        _ => Ok(()),
     }
 }
 
-fn plan_columns(
-    header: &ByteRecord,
-    time_index: Option<usize>,
-    first: &[ByteRecord],
-) -> Vec<ValueColumn> {
+fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) -> Vec<ValueColumn> {
+    let time_index = match time {
+        CsvTimeAxis::Column { index, .. } => Some(index),
+        CsvTimeAxis::RowNumber => None,
+    };
+    let timed: Vec<&ByteRecord> = match time {
+        CsvTimeAxis::Column { index, unit } => first
+            .iter()
+            .filter(|row| parse_timestamp_us(row.get(index).unwrap_or_default(), unit).is_some())
+            .collect(),
+        CsvTimeAxis::RowNumber => Vec::new(),
+    };
+    let sample: Vec<&ByteRecord> = if timed.is_empty() {
+        first.iter().collect()
+    } else {
+        timed
+    };
     let mut used = HashSet::new();
     header
         .iter()
@@ -415,14 +426,14 @@ fn plan_columns(
             ValueColumn {
                 index,
                 name,
-                kind: infer_kind(first, index),
+                kind: infer_kind(&sample, index),
                 bad_cells: 0,
             }
         })
         .collect()
 }
 
-fn infer_kind(rows: &[ByteRecord], index: usize) -> ColumnKind {
+fn infer_kind(rows: &[&ByteRecord], index: usize) -> ColumnKind {
     let numeric = rows.iter().all(|row| {
         let cell = row.get(index).unwrap_or_default().trim_ascii();
         cell.is_empty() || parse_float(cell).is_some()

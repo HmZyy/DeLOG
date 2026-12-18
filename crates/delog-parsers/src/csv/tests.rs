@@ -283,6 +283,24 @@ mod parsing {
     }
 
     #[test]
+    fn a_units_row_under_the_header_keeps_columns_numeric() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"time,volt,amp\ns,V,A\n0.0,12.1,3.2\n0.1,12.0,3.3\n",
+        );
+        result.unwrap();
+        let dtypes: Vec<DataType> = sink.batches[0]
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.dtype.clone())
+            .collect();
+        assert_eq!(dtypes, [DataType::Float64, DataType::Float64]);
+        assert_eq!(floats(&sink, "volt"), [Some(12.1), Some(12.0)]);
+        assert_eq!(timestamps(&sink), [0, 100_000]);
+    }
+
+    #[test]
     fn bad_cells_after_the_first_batch_become_nulls() {
         let mut text = String::from("t,a\n");
         for i in 0..CSV_BATCH_ROWS {
