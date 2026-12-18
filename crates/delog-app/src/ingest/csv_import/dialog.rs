@@ -60,7 +60,7 @@ pub fn time_check(samples: &[String], choice: CsvTimeChoice, unit: CsvTimeUnit) 
     else {
         return TimeCheck::new(
             CheckTone::Bad,
-            "No readable times in this column — pick another column or number the rows",
+            "No readable times in the sample rows — check the column and unit; rows without a time are skipped",
         );
     };
     let epoch = first >= EPOCH_FLOOR_US;
@@ -180,7 +180,7 @@ pub fn show(queue: &mut CsvImportQueue, ctx: &egui::Context) -> Option<CsvImport
     if action.is_none() && !popup_open {
         if escape {
             action = Some(Action::Skip);
-        } else if enter && enter_allowed && ready(draft) {
+        } else if enter && enter_allowed && draft.config().is_some() {
             action = Some(Action::Load);
         }
     }
@@ -209,10 +209,6 @@ fn draft_check(draft: &CsvImportDraft) -> Option<TimeCheck> {
         CsvTimeChoice::RowNumber => Vec::new(),
     };
     Some(time_check(&samples, choice, draft.unit))
-}
-
-fn ready(draft: &CsvImportDraft) -> bool {
-    draft.config().is_some() && draft_check(draft).is_none_or(|check| check.tone != CheckTone::Bad)
 }
 
 fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {
@@ -651,12 +647,7 @@ fn footer(
     tokens: &DesignTokens,
 ) -> Option<Action> {
     let mut action = None;
-    let can_load = ready(draft);
-    let blocked = if draft.choice.is_none() {
-        "Pick the time column first"
-    } else {
-        "This column has no readable times"
-    };
+    let can_load = draft.config().is_some();
     ui.horizontal(|ui| {
         if queued
             && ui
@@ -672,7 +663,7 @@ fn footer(
                 .min_size(Vec2::new(72.0, tokens.control_height));
             if ui
                 .add_enabled(can_load, load)
-                .on_disabled_hover_text(blocked)
+                .on_disabled_hover_text("Pick the time column first")
                 .clicked()
             {
                 action = Some(Action::Load);
