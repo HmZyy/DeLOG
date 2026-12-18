@@ -180,3 +180,236 @@ fn a_new_batch_after_the_queue_drains_restarts_the_count() {
     queue.accept_preview(path("b"), Ok(preview(b"t,x\n1,2\n")));
     assert_eq!(position(&mut queue), Some((1, 1)));
 }
+
+mod dialog {
+    use super::*;
+    use crate::ingest::csv_import::dialog::{CheckTone, TimeCheck, time_check};
+
+    fn cells(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    fn check(values: &[&str], unit: CsvTimeUnit) -> TimeCheck {
+        time_check(&cells(values), CsvTimeChoice::Column(0), unit)
+    }
+
+    fn press(key: egui::Key) -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        input
+    }
+
+    fn step(
+        ctx: &egui::Context,
+        queue: &mut CsvImportQueue,
+        input: egui::RawInput,
+    ) -> Option<CsvImportEvent> {
+        let mut event = None;
+        let _ = ctx.run_ui(input, |ui| {
+            event = show(queue, ui.ctx());
+        });
+        event
+    }
+
+    fn frame(queue: &mut CsvImportQueue, input: egui::RawInput) -> Option<CsvImportEvent> {
+        step(&egui::Context::default(), queue, input)
+    }
+
+    #[test]
+    fn relative_samples_report_interval_rate_and_span() {
+        let check = check(&["0", "0.01", "0.02", "0.03", "0.04"], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Ok);
+        assert_eq!(check.text, "Every 10 ms · 100 Hz · 5 rows span 40 ms");
+    }
+
+    #[test]
+    fn epoch_samples_report_the_utc_start() {
+        let check = check(&["1700000000", "1700000001"], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Ok);
+        assert_eq!(
+            check.text,
+            "Starts 2023-11-14 22:13:20.000 UTC · every 1 s · 1 Hz"
+        );
+    }
+
+    #[test]
+    fn an_hourly_interval_is_flagged() {
+        let check = check(&["0", "3600", "7200"], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Warn);
+        assert!(
+            check.text.ends_with("— is the unit right?"),
+            "{}",
+            check.text
+        );
+        assert!(check.text.starts_with("Every 1 h · "), "{}", check.text);
+    }
+
+    #[test]
+    fn a_megahertz_rate_is_flagged() {
+        let check = check(&["0", "1", "2"], CsvTimeUnit::Microseconds);
+        assert_eq!(check.tone, CheckTone::Warn);
+        assert!(
+            check.text.starts_with("Every 1 µs · 1 MHz"),
+            "{}",
+            check.text
+        );
+    }
+
+    #[test]
+    fn samples_sharing_one_time_are_flagged() {
+        let check = check(&["5", "5"], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Warn);
+        assert_eq!(
+            check.text,
+            "The sample rows all share one time — is the unit right?"
+        );
+    }
+
+    #[test]
+    fn unreadable_samples_are_reported() {
+        let check = check(&["x", ""], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Bad);
+        assert_eq!(
+            check.text,
+            "No readable times in this column — pick another column or number the rows"
+        );
+    }
+
+    #[test]
+    fn a_single_sample_reports_its_start() {
+        let check = check(&["2.5"], CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Ok);
+        assert_eq!(check.text, "Starts at 2.5 s");
+    }
+
+    #[test]
+    fn row_numbers_count_seconds() {
+        let check = time_check(&[], CsvTimeChoice::RowNumber, CsvTimeUnit::Seconds);
+        assert_eq!(check.tone, CheckTone::Ok);
+        assert_eq!(check.text, "1 row = 1 s");
+    }
+
+    #[test]
+    fn nothing_is_drawn_without_a_draft() {
+        let mut queue = CsvImportQueue::new();
+        assert_eq!(frame(&mut queue, press(egui::Key::Enter)), None);
+    }
+
+    #[test]
+    fn escape_skips_the_current_file() {
+        let mut queue = queue_with(&[("a", b"t,x\n1,2\n"), ("b", b"t,x\n1,2\n")]);
+        assert_eq!(frame(&mut queue, press(egui::Key::Escape)), None);
+        assert_eq!(queue.current_mut().unwrap().path, path("b"));
+    }
+
+    #[test]
+    fn enter_loads_when_a_time_choice_exists() {
+        let mut queue = queue_with(&[("a", b"time_ms,x\n1,2\n")]);
+        let event = frame(&mut queue, press(egui::Key::Enter));
+        assert_eq!(
+            event,
+            Some(CsvImportEvent::Load {
+                path: path("a"),
+                config: CsvConfig {
+                    delimiter: b',',
+                    time: CsvTimeAxis::Column {
+                        index: 0,
+                        unit: CsvTimeUnit::Milliseconds,
+                    },
+                },
+            })
+        );
+        assert!(queue.current_mut().is_none());
+    }
+
+    #[test]
+    fn enter_does_nothing_without_a_time_choice() {
+        let mut queue = queue_with(&[("a", b"a,b\n1,2\n")]);
+        assert_eq!(frame(&mut queue, press(egui::Key::Enter)), None);
+        assert_eq!(queue.current_mut().unwrap().path, path("a"));
+    }
+
+    #[test]
+    fn enter_on_a_focused_control_does_not_load() {
+        let mut queue = queue_with(&[("a", b"a,b\n1,2\n")]);
+        let ctx = egui::Context::default();
+        step(&ctx, &mut queue, egui::RawInput::default());
+        step(&ctx, &mut queue, press(egui::Key::Tab));
+        step(&ctx, &mut queue, press(egui::Key::Tab));
+        step(&ctx, &mut queue, egui::RawInput::default());
+        assert!(ctx.memory(|memory| memory.focused().is_some()));
+        assert_eq!(step(&ctx, &mut queue, press(egui::Key::Enter)), None);
+        assert_eq!(queue.current_mut().unwrap().path, path("a"));
+    }
+
+    #[test]
+    fn enter_after_picking_a_column_with_the_keyboard_loads() {
+        let mut queue = queue_with(&[("a", b"a,b\n1,2\n")]);
+        let ctx = egui::Context::default();
+        step(&ctx, &mut queue, egui::RawInput::default());
+        step(&ctx, &mut queue, press(egui::Key::Tab));
+        step(&ctx, &mut queue, press(egui::Key::Tab));
+        step(&ctx, &mut queue, egui::RawInput::default());
+        step(&ctx, &mut queue, press(egui::Key::Space));
+        step(&ctx, &mut queue, egui::RawInput::default());
+        let unit = queue.current_mut().unwrap().unit;
+        assert_eq!(
+            queue.current_mut().unwrap().choice,
+            Some(CsvTimeChoice::Column(0))
+        );
+        assert_eq!(
+            step(&ctx, &mut queue, press(egui::Key::Enter)),
+            Some(CsvImportEvent::Load {
+                path: path("a"),
+                config: CsvConfig {
+                    delimiter: b',',
+                    time: CsvTimeAxis::Column { index: 0, unit },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn enter_does_not_load_a_column_without_readable_times() {
+        let mut queue = queue_with(&[("a", b"name,x\nalpha,1\nbeta,2\n")]);
+        queue.current_mut().unwrap().choice = Some(CsvTimeChoice::Column(0));
+        assert_eq!(frame(&mut queue, press(egui::Key::Enter)), None);
+        assert_eq!(queue.current_mut().unwrap().path, path("a"));
+    }
+
+    #[test]
+    fn escape_closing_the_separator_menu_keeps_the_file() {
+        let mut queue = queue_with(&[("a", b"t,x\n1,2\n"), ("b", b"t,x\n1,2\n")]);
+        let ctx = egui::Context::default();
+        step(&ctx, &mut queue, egui::RawInput::default());
+        step(&ctx, &mut queue, press(egui::Key::Tab));
+        step(&ctx, &mut queue, egui::RawInput::default());
+        step(&ctx, &mut queue, press(egui::Key::Space));
+        step(&ctx, &mut queue, egui::RawInput::default());
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_eq!(step(&ctx, &mut queue, press(egui::Key::Escape)), None);
+        step(&ctx, &mut queue, egui::RawInput::default());
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(queue.current_mut().unwrap().path, path("a"));
+    }
+
+    #[test]
+    fn a_wide_file_draws_without_panicking() {
+        let mut header = Vec::new();
+        let mut row = Vec::new();
+        for i in 0..150 {
+            header.push(format!("column_{i}"));
+            row.push(format!("{}", i as f64 * 1.5));
+        }
+        let text = format!("{}\n{}\n", header.join(","), row.join(","));
+        let mut queue = queue_with(&[("wide", text.as_bytes())]);
+        assert_eq!(frame(&mut queue, egui::RawInput::default()), None);
+        assert!(queue.current_mut().is_some());
+    }
+}

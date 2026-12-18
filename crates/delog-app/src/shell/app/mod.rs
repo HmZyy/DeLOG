@@ -3801,6 +3801,9 @@ impl eframe::App for DelogApp {
             self.schema_dialog.push(pending);
         }
         self.schema_dialog.ui(ui.ctx());
+        if let Some(event) = crate::ingest::csv_import::show(&mut self.csv_import, ui.ctx()) {
+            self.handle_csv_import_event(event);
+        }
         crate::ui::message_popup::show_all(&mut self.message_popups, ui.ctx());
         let settings_before = self
             .settings_dialog

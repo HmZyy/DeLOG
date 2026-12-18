@@ -5,8 +5,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use delog_parsers::{CsvConfig, CsvPreview, CsvPreviewError, CsvTimeAxis, CsvTimeUnit};
 
+mod dialog;
 #[cfg(test)]
 mod tests;
+
+pub use dialog::show;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvTimeChoice {
