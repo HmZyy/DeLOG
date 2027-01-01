@@ -52,7 +52,19 @@ pub fn decimals_for_step(step: f64) -> usize {
     d.clamp(0.0, 8.0) as usize
 }
 
+const SCIENTIFIC_STEP: f64 = 1e-8;
+const SCIENTIFIC_MAX_DIGITS: f64 = 8.0;
+
 pub fn format_tick(value: f64, step: f64) -> String {
+    if step > 0.0 && step < SCIENTIFIC_STEP {
+        if value.abs() < step * 1e-6 {
+            return "0".to_owned();
+        }
+        let digits = value.abs().log10().floor() - step.log10().floor();
+        if digits <= SCIENTIFIC_MAX_DIGITS {
+            return format!("{value:.*e}", digits.max(0.0) as usize);
+        }
+    }
     format!("{value:.*}", decimals_for_step(step))
 }
 
@@ -457,5 +469,23 @@ mod tests {
             egui::Pos2::ZERO,
             egui::vec2(2.0, 2.0),
         )));
+    }
+
+    #[test]
+    fn very_small_values_get_scientific_labels() {
+        let formatting = y_axis_formatting(0.0, (-3.3e-17, 3.3e-17), 300.0);
+        let labels: Vec<_> = formatting.ticks.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["-3e-17", "-2e-17", "-1e-17", "0", "1e-17", "2e-17", "3e-17"]
+        );
+        assert_eq!(formatting.offset_annotation, None);
+    }
+
+    #[test]
+    fn scientific_labels_keep_the_digits_the_step_needs() {
+        assert_eq!(format_tick(1.25e-9, 5e-11), "1.25e-9");
+        assert_eq!(format_tick(1.0e-10, 5e-11), "1.0e-10");
+        assert_eq!(format_tick(0.5, 0.1), "0.5");
     }
 }

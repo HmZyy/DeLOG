@@ -9,6 +9,29 @@ fn y_padding_matches_normal_plot_policy() {
 }
 
 #[test]
+fn a_very_small_signal_fills_the_plot() {
+    let (lo, hi) = (-3.2e-17, 3.0e-17);
+    let (min, max) = padded_y_range(lo, hi);
+    assert!(min < lo && max > hi && max - min < 1.2 * (hi - lo));
+    let range = PreparedYRange::new(0.0, lo, hi).unwrap().padded();
+    assert!(sync_y_axis(range, 0.0).is_some());
+}
+
+#[test]
+fn a_span_too_small_to_draw_is_treated_as_flat() {
+    assert_eq!(padded_y_range(0.0, 1.0e-40), (-1.0, 1.0));
+    assert_eq!(padded_y_range(1.0, 1.0 + f64::EPSILON).0, 0.0);
+}
+
+#[test]
+fn rounding_noise_around_a_constant_stays_flat() {
+    let (min, max) = padded_y_range(0.3, 0.3 + 1.2e-16);
+    assert!(max - min > 1.0);
+    let range = PreparedYRange::new(0.3, 0.0, 5.6e-17).unwrap().padded();
+    assert!(range.span() > 1.0);
+}
+
+#[test]
 fn both_padding_paths_fallback_when_padding_overflows() {
     let min = f64::MAX / 2.0;
     let max = f64::MAX;
