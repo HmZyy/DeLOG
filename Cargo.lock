@@ -1073,7 +1073,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "delog-api"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "delog-core",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "delog-app"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arboard",
  "arrow",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "delog-cache"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "criterion",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "delog-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "delog-flow"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "delog-core",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "delog-parquet-format"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "serde",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "delog-parsers"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "bytes",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "delog-render"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "bytemuck",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "delog-script"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "criterion",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "delog-stream"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "arrow",
  "criterion",
