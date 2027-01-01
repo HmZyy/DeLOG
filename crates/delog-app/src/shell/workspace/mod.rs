@@ -530,15 +530,33 @@ impl Workspace {
             Some((tile, edge)) => {
                 self.attach_split(tile, pane, edge.split_direction(), edge.insert_before())
             }
-            None => self
-                .tree
-                .root()
-                .and_then(|root| self.attach_split(root, pane, SplitDirection::Horizontal, false)),
+            None => match (self.last_image(), self.tree.root()) {
+                (Some(image), _) => self.attach_split(image, pane, SplitDirection::Vertical, false),
+                (None, Some(root)) => {
+                    self.attach_split(root, pane, SplitDirection::Horizontal, false)
+                }
+                (None, None) => None,
+            },
         };
         if attached.is_none() {
             self.tree.root = Some(pane);
         }
+        self.tree.make_active(|id, _| id == pane);
         self.focused = Some(pane);
+    }
+
+    fn last_image(&self) -> Option<egui_tiles::TileId> {
+        let mut pending: Vec<_> = self.tree.root().into_iter().collect();
+        while let Some(id) = pending.pop() {
+            match self.tree.tiles.get(id) {
+                Some(egui_tiles::Tile::Pane(Pane::Image(_))) => return Some(id),
+                Some(egui_tiles::Tile::Container(container)) => {
+                    pending.extend(container.children())
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub fn show_image(&mut self, topic: TopicId, name: &str) {
@@ -564,7 +582,11 @@ impl Workspace {
             self.focused = Some(tile);
             return;
         }
-        self.open_image(topic, name, Some((tile, edge.unwrap_or(DropEdge::Right))));
+        let at = match edge {
+            None if self.last_image().is_some() => None,
+            edge => Some((tile, edge.unwrap_or(DropEdge::Right))),
+        };
+        self.open_image(topic, name, at);
     }
 
     pub fn focused_image(&self) -> Option<TopicId> {
@@ -671,6 +693,9 @@ impl Workspace {
                     // Insert at `index`; appending would shuffle the pane to
                     // the end of the parent.
                     insert_child_at(parent, index, replacement);
+                    if let egui_tiles::Container::Linear(linear) = parent {
+                        linear.shares.replace_with(tile_id, replacement);
+                    }
                     if let egui_tiles::Container::Tabs(tabs) = parent {
                         tabs.set_active(replacement);
                     }
