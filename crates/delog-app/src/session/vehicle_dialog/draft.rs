@@ -9,7 +9,18 @@ use crate::scene3d::vehicle::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PosMode {
     Ned,
+    Enu,
     Gps,
+}
+
+impl PosMode {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Ned => "Local NED",
+            Self::Enu => "Local ENU",
+            Self::Gps => "Global GPS",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +42,7 @@ pub(super) struct Draft {
     pub(super) north: Option<FieldId>,
     pub(super) east: Option<FieldId>,
     pub(super) down: Option<FieldId>,
+    pub(super) up: Option<FieldId>,
     pub(super) lat: Option<FieldId>,
     pub(super) lon: Option<FieldId>,
     pub(super) alt: Option<FieldId>,
@@ -80,6 +92,7 @@ impl Default for Draft {
             north: None,
             east: None,
             down: None,
+            up: None,
             lat: None,
             lon: None,
             alt: None,
@@ -145,23 +158,20 @@ impl Draft {
                 d.north = Some(*north);
                 d.east = Some(*east);
                 d.down = Some(*down);
-                match reference {
-                    None => {}
-                    Some(NedReference::Manual(r)) => {
-                        d.ned_has_ref = true;
-                        d.ned_ref_manual = true;
-                        d.ref_lat = r.lat_deg;
-                        d.ref_lon = r.lon_deg;
-                        d.ref_alt = r.alt_m;
-                    }
-                    Some(NedReference::Fields { lat, lon, alt }) => {
-                        d.ned_has_ref = true;
-                        d.ned_ref_manual = false;
-                        d.ref_lat_f = Some(*lat);
-                        d.ref_lon_f = Some(*lon);
-                        d.ref_alt_f = Some(*alt);
-                    }
-                }
+                d.set_reference(reference.as_ref());
+            }
+            PosMapping::Enu {
+                east,
+                north,
+                up,
+                reference,
+            } => {
+                d.pos_mode = PosMode::Enu;
+                d.pos_topic = topic_of(*east);
+                d.east = Some(*east);
+                d.north = Some(*north);
+                d.up = Some(*up);
+                d.set_reference(reference.as_ref());
             }
             PosMapping::Gps {
                 lat,
@@ -219,6 +229,44 @@ impl Draft {
         self.label = previous_label;
     }
 
+    fn set_reference(&mut self, reference: Option<&NedReference>) {
+        match reference {
+            None => {}
+            Some(NedReference::Manual(r)) => {
+                self.ned_has_ref = true;
+                self.ned_ref_manual = true;
+                self.ref_lat = r.lat_deg;
+                self.ref_lon = r.lon_deg;
+                self.ref_alt = r.alt_m;
+            }
+            Some(NedReference::Fields { lat, lon, alt }) => {
+                self.ned_has_ref = true;
+                self.ned_ref_manual = false;
+                self.ref_lat_f = Some(*lat);
+                self.ref_lon_f = Some(*lon);
+                self.ref_alt_f = Some(*alt);
+            }
+        }
+    }
+
+    fn reference(&self) -> Option<NedReference> {
+        if !self.ned_has_ref {
+            None
+        } else if self.ned_ref_manual {
+            Some(NedReference::Manual(GeoRef {
+                lat_deg: self.ref_lat,
+                lon_deg: self.ref_lon,
+                alt_m: self.ref_alt,
+            }))
+        } else {
+            Some(NedReference::Fields {
+                lat: self.ref_lat_f?,
+                lon: self.ref_lon_f?,
+                alt: self.ref_alt_f?,
+            })
+        }
+    }
+
     pub(super) fn is_incomplete(&self) -> bool {
         self.build().is_none()
     }
@@ -230,22 +278,13 @@ impl Draft {
                 north: self.north?,
                 east: self.east?,
                 down: self.down?,
-                reference: if !self.ned_has_ref {
-                    None
-                } else if self.ned_ref_manual {
-                    Some(NedReference::Manual(GeoRef {
-                        lat_deg: self.ref_lat,
-                        lon_deg: self.ref_lon,
-                        alt_m: self.ref_alt,
-                    }))
-                } else {
-                    match (self.ref_lat_f, self.ref_lon_f, self.ref_alt_f) {
-                        (Some(lat), Some(lon), Some(alt)) => {
-                            Some(NedReference::Fields { lat, lon, alt })
-                        }
-                        _ => None,
-                    }
-                },
+                reference: self.reference(),
+            },
+            PosMode::Enu => PosMapping::Enu {
+                east: self.east?,
+                north: self.north?,
+                up: self.up?,
+                reference: self.reference(),
             },
             PosMode::Gps => PosMapping::Gps {
                 lat: self.lat?,
@@ -331,8 +370,8 @@ pub(super) fn general_summary(draft: &Draft, source_name: Option<&str>) -> Strin
 pub(super) fn position_summary(draft: &Draft, topic_name: Option<&str>) -> String {
     let mut parts = Vec::new();
     match draft.pos_mode {
-        PosMode::Ned => {
-            parts.push("Local NED".to_owned());
+        PosMode::Ned | PosMode::Enu => {
+            parts.push(draft.pos_mode.label().to_owned());
             if let Some(topic) = topic_name {
                 parts.push(topic.to_owned());
             }
@@ -341,7 +380,7 @@ pub(super) fn position_summary(draft: &Draft, topic_name: Option<&str>) -> Strin
             }
         }
         PosMode::Gps => {
-            parts.push("Global GPS".to_owned());
+            parts.push(draft.pos_mode.label().to_owned());
             if let Some(topic) = topic_name {
                 parts.push(topic.to_owned());
             }

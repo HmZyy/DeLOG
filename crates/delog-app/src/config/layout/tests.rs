@@ -211,6 +211,71 @@ fn legacy_vehicle_layout_without_show_path_defaults_to_visible_path() {
 }
 
 #[test]
+fn enu_vehicle_round_trips_through_layout_json() {
+    let snapshot = snapshot_with_topics(&[
+        ("other", "POSE", &["x", "y", "z", "lat", "lon", "alt"]),
+        ("log", "POSE", &["x", "y", "z", "lat", "lon", "alt"]),
+    ]);
+    let source = snapshot
+        .sources
+        .iter()
+        .find(|source| source.entry.label == "log")
+        .unwrap();
+    let topic = source.topics[0];
+    let id = |name: &str| {
+        snapshot
+            .fields
+            .iter()
+            .find(|field| field.topic == topic && field.name == name)
+            .unwrap()
+            .id
+    };
+    for reference in [
+        None,
+        Some(NedReference::Manual(GeoRef {
+            lat_deg: 48.0,
+            lon_deg: 2.0,
+            alt_m: 35.0,
+        })),
+        Some(NedReference::Fields {
+            lat: id("lat"),
+            lon: id("lon"),
+            alt: id("alt"),
+        }),
+    ] {
+        let cfg = VehicleConfig {
+            runtime: crate::scene3d::vehicle::VehicleRuntime::unassigned(),
+            source: source.entry.id,
+            label: "Vehicle".to_owned(),
+            show: true,
+            show_path: true,
+            pos: PosMapping::Enu {
+                east: id("x"),
+                north: id("y"),
+                up: id("z"),
+                reference,
+            },
+            ori: OriMapping::Static,
+            model: ModelKind::Cone,
+            color: Color32::from_rgb(1, 2, 3),
+            path_color: Color32::from_rgb(4, 5, 6),
+            scale: 1.5,
+        };
+
+        let layout = vehicle_config_to_layout(&cfg, &snapshot).expect("vehicle should serialize");
+        let json = serde_json::to_value(&layout).unwrap();
+        assert_eq!(json["position"]["enu"]["east"]["field"], "x");
+        assert_eq!(json["position"]["enu"]["north"]["field"], "y");
+        assert_eq!(json["position"]["enu"]["up"]["field"], "z");
+
+        let layout: VehicleLayout = serde_json::from_value(json).unwrap();
+        let resolved = vehicle_config_from_layout_for_source(&layout, &snapshot, source.entry.id)
+            .expect("vehicle should resolve");
+        assert_eq!(resolved, cfg);
+    }
+}
+
+#[test]
 fn vehicle_layout_helpers_round_trip_static_ned_vehicle() {
     let snapshot = snapshot_with_topics(&[("log", "LOCAL_POSITION_NED", &["x", "y", "z"])]);
     let source = snapshot

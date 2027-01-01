@@ -101,7 +101,7 @@ fn every_derived_dropdown_falls_back_to_a_plain_count() {
             (
                 "session/vehicle_dialog",
                 VEHICLE_DIALOG,
-                &["vehicles", "sources", "fields"],
+                &["vehicles", "sources"],
             ),
             ("shell/workspace/mod.rs", WORKSPACE, &["vehicles"]),
             (
@@ -121,10 +121,12 @@ fn every_derived_dropdown_falls_back_to_a_plain_count() {
 
 #[test]
 fn a_searchable_picker_is_told_the_noun_it_lists() {
-    assert!(
-        VEHICLE_DIALOG.contains("topics, \"topics\")"),
-        "searchable_combo call sites should name the type they list"
-    );
+    for call in ["topics, \"topics\")", "fields, \"fields\")"] {
+        assert!(
+            VEHICLE_DIALOG.contains(call),
+            "searchable_combo call sites should name the type they list: {call}"
+        );
+    }
 }
 
 #[test]

@@ -102,6 +102,12 @@ pub enum PosMapping {
         down: FieldId,
         reference: Option<NedReference>,
     },
+    Enu {
+        east: FieldId,
+        north: FieldId,
+        up: FieldId,
+        reference: Option<NedReference>,
+    },
     /// Geodetic → NED about the first valid fix.
     Gps {
         lat: FieldId,
@@ -263,6 +269,7 @@ pub(super) fn field_topic_range(snapshot: &StoreSnapshot, field: FieldId) -> Opt
 fn position_topic_range(snapshot: &StoreSnapshot, pos: &PosMapping) -> Option<(i64, i64)> {
     let anchor = match pos {
         PosMapping::Ned { north, .. } => *north,
+        PosMapping::Enu { east, .. } => *east,
         PosMapping::Gps { lat, .. } => *lat,
     };
     field_topic_range(snapshot, anchor)
@@ -290,6 +297,19 @@ fn position_at(
                 read_eng(&dv, dm, t_us)? as f32,
             );
             Some(geo::ned_to_render(ned))
+        }
+        PosMapping::Enu {
+            east, north, up, ..
+        } => {
+            let (ev, em) = open(snapshot, *east)?;
+            let (nv, nm) = open(snapshot, *north)?;
+            let (uv, um) = open(snapshot, *up)?;
+            let enu = Vec3::new(
+                read_eng(&ev, em, t_us)? as f32,
+                read_eng(&nv, nm, t_us)? as f32,
+                read_eng(&uv, um, t_us)? as f32,
+            );
+            Some(geo::enu_to_render(enu))
         }
         PosMapping::Gps {
             lat,
@@ -404,7 +424,7 @@ pub(crate) fn pose_at_with_position_reference(
 
 /// GPS reference is supplied by the caller so it can be resolved once and
 /// reused across frames instead of re-scanning for the first fix per call.
-/// Ignored for NED-mapped vehicles.
+/// Ignored for NED- and ENU-mapped vehicles.
 pub(crate) fn pose_at_with_ref(
     snapshot: &StoreSnapshot,
     config: &VehicleConfig,
@@ -440,6 +460,9 @@ pub(super) fn position_row_source<'a>(
         PosMapping::Ned {
             north, east, down, ..
         } => [*north, *east, *down],
+        PosMapping::Enu {
+            east, north, up, ..
+        } => [*east, *north, *up],
         PosMapping::Gps { lat, lon, alt, .. } => [*lat, *lon, *alt],
     };
     let entries = fields.map(|field| snapshot.fields.get(field.index()).filter(|e| e.id == field));
@@ -496,6 +519,14 @@ fn position_from_row(
                 row_value(rows, chunk, 2, row)? as f32,
             );
             Some(geo::ned_to_render(ned))
+        }
+        PosMapping::Enu { .. } => {
+            let enu = Vec3::new(
+                row_value(rows, chunk, 0, row)? as f32,
+                row_value(rows, chunk, 1, row)? as f32,
+                row_value(rows, chunk, 2, row)? as f32,
+            );
+            Some(geo::enu_to_render(enu))
         }
         PosMapping::Gps {
             lat_lon_dege7,
@@ -663,12 +694,13 @@ pub(crate) fn geodetic_rows(
     Some(out)
 }
 
-/// Resolve a NED-mapped vehicle's geodetic origin to `(lat_rad, lon_rad, alt_m)`.
+/// Resolve a NED- or ENU-mapped vehicle's geodetic origin to `(lat_rad, lon_rad, alt_m)`.
 pub(crate) fn ned_reference_origin(
     snapshot: &StoreSnapshot,
     config: &VehicleConfig,
 ) -> Option<(f64, f64, f64)> {
-    let PosMapping::Ned { reference, .. } = &config.pos else {
+    let (PosMapping::Ned { reference, .. } | PosMapping::Enu { reference, .. }) = &config.pos
+    else {
         return None;
     };
     match reference.as_ref()? {
@@ -684,7 +716,7 @@ pub(crate) fn ned_reference_origin(
 }
 
 /// Resolve the geodetic anchor used to place map imagery for a vehicle.
-/// GPS mappings use their first valid fix; NED mappings use their configured
+/// GPS mappings use their first valid fix; NED and ENU mappings use their configured
 /// manual or field-backed reference.
 pub(crate) fn geodetic_reference(
     snapshot: &StoreSnapshot,
@@ -692,7 +724,7 @@ pub(crate) fn geodetic_reference(
 ) -> Option<[f64; 3]> {
     let reference = match config.pos {
         PosMapping::Gps { .. } => gps_reference(snapshot, config),
-        PosMapping::Ned { .. } => ned_reference_origin(snapshot, config),
+        PosMapping::Ned { .. } | PosMapping::Enu { .. } => ned_reference_origin(snapshot, config),
     }?;
     Some([reference.0, reference.1, reference.2])
 }
@@ -1089,6 +1121,61 @@ mod tests {
             trajectory.points,
             vec![[0.0, 0.0, 0.0], [0.0, 0.0, -10.0], [0.0, 0.0, 0.0]]
         );
+    }
+
+    fn enu_config(fields: [FieldId; 3], reference: Option<NedReference>) -> VehicleConfig {
+        VehicleConfig {
+            pos: PosMapping::Enu {
+                east: fields[0],
+                north: fields[1],
+                up: fields[2],
+                reference,
+            },
+            ..ned_config(fields)
+        }
+    }
+
+    #[test]
+    fn enu_positions_match_the_same_track_in_ned() {
+        let times = vec![0, 100_000];
+        let (ned, n) = ned_snapshot(
+            times.clone(),
+            vec![10.0, 11.0],
+            vec![20.0, 22.0],
+            vec![-30.0, -33.0],
+        );
+        let (enu, e) = ned_snapshot(times, vec![20.0, 22.0], vec![10.0, 11.0], vec![30.0, 33.0]);
+        let ned_config = ned_config(n);
+        let enu_config = enu_config(e, None);
+
+        let pose = pose_at(&enu, &enu_config, 100_000).unwrap();
+        assert_eq!(pose.pos, Vec3::new(22.0, 33.0, -11.0));
+        assert_eq!(pose.pos, pose_at(&ned, &ned_config, 100_000).unwrap().pos);
+
+        let trajectory = build_trajectory(&enu, &enu_config, None);
+        assert_eq!(
+            trajectory.points,
+            vec![[20.0, 30.0, -10.0], [22.0, 33.0, -11.0]]
+        );
+        assert_eq!(
+            trajectory.points,
+            build_trajectory(&ned, &ned_config, None).points
+        );
+    }
+
+    #[test]
+    fn enu_geodetic_reference_uses_the_configured_origin() {
+        let (snap, f) = ned_snapshot(vec![0], vec![0.0], vec![0.0], vec![0.0]);
+        assert!(geodetic_reference(&snap, &enu_config(f, None)).is_none());
+        let manual = NedReference::Manual(GeoRef {
+            lat_deg: 48.0,
+            lon_deg: 2.0,
+            alt_m: 35.0,
+        });
+        let reference = geodetic_reference(&snap, &enu_config(f, Some(manual))).unwrap();
+        assert!((reference[0].to_degrees() - 48.0).abs() < 1e-9);
+        assert!((reference[1].to_degrees() - 2.0).abs() < 1e-9);
+        assert_eq!(reference[2], 35.0);
     }
 
     #[test]

@@ -315,6 +315,119 @@ fn incompleteness_agrees_with_whether_the_vehicle_builds() {
     }
 }
 
+fn mapped_enu_draft() -> Draft {
+    Draft {
+        source: Some(SourceId(0)),
+        pos_mode: PosMode::Enu,
+        pos_topic: Some(TopicId(0)),
+        east: Some(FieldId(0)),
+        north: Some(FieldId(1)),
+        up: Some(FieldId(2)),
+        ..Draft::default()
+    }
+}
+
+#[test]
+fn an_enu_draft_round_trips_through_a_vehicle() {
+    let snapshot = test_snapshot();
+    let mut draft = mapped_enu_draft();
+    draft.ned_has_ref = true;
+    draft.ned_ref_manual = true;
+    draft.ref_lat = 48.0;
+
+    let config = draft.build().expect("a mapped ENU draft should build");
+    assert_eq!(
+        config.pos,
+        crate::scene3d::vehicle::PosMapping::Enu {
+            east: FieldId(0),
+            north: FieldId(1),
+            up: FieldId(2),
+            reference: Some(crate::scene3d::vehicle::NedReference::Manual(
+                crate::scene3d::vehicle::GeoRef {
+                    lat_deg: 48.0,
+                    lon_deg: 0.0,
+                    alt_m: 0.0,
+                }
+            )),
+        }
+    );
+    let restored = Draft::from_config(&config, &snapshot);
+    assert!(restored.pos_mode == PosMode::Enu);
+    assert_eq!(restored.pos_topic, Some(TopicId(0)));
+    assert_eq!(restored.build(), Some(config));
+
+    draft.up = None;
+    assert!(draft.is_incomplete(), "ENU needs an up field");
+}
+
+#[test]
+fn an_enu_profile_draft_round_trips_through_a_document() {
+    let draft = ProfileDraft {
+        pos_mode: PosMode::Enu,
+        pos_topic: "POSE".to_owned(),
+        east: "x".to_owned(),
+        north: "y".to_owned(),
+        up: "z".to_owned(),
+        ned_has_ref: true,
+        ref_lat_f: "lat".to_owned(),
+        ref_lon_f: "lon".to_owned(),
+        ref_alt_f: "alt".to_owned(),
+        ..ProfileDraft::default()
+    };
+    let doc = draft.to_doc("enu").expect("the draft is valid");
+    let restored = ProfileDraft::from_doc(&doc);
+
+    assert!(restored.pos_mode == PosMode::Enu);
+    assert_eq!(restored.to_doc("enu").unwrap(), doc);
+    assert_eq!(
+        [restored.east, restored.north, restored.up],
+        ["x", "y", "z"]
+    );
+    assert!(restored.ned_has_ref);
+    assert_eq!(restored.ref_alt_f, "alt");
+}
+
+#[test]
+fn both_tabs_offer_enu_and_show_its_axes_in_order() {
+    let snapshot = test_snapshot();
+    let axes = |painted: &[String]| -> Vec<String> {
+        painted
+            .iter()
+            .filter(|text| ["East (X)", "North (Y)", "Up (Z)"].contains(&text.as_str()))
+            .cloned()
+            .collect()
+    };
+
+    let ctx = egui::Context::default();
+    let mut dialog = VehicleDialog {
+        profile_editor_draft: ProfileDraft {
+            pos_mode: PosMode::Enu,
+            ..ProfileDraft::default()
+        },
+        drafts: vec![mapped_enu_draft()],
+        ..VehicleDialog::default()
+    };
+    for profiles in [false, true] {
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            painted = painted_frame(&ctx, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    if profiles {
+                        super::profiles_tab::show_profiles_tab(ui, &mut dialog, &snapshot);
+                    } else {
+                        super::vehicles_tab::show_vehicle_config_tab(ui, &mut dialog, &snapshot);
+                    }
+                });
+            });
+        }
+        assert!(
+            painted.iter().any(|text| text == "Local (ENU)"),
+            "profiles tab {profiles}: {painted:?}"
+        );
+        assert_eq!(axes(&painted), ["East (X)", "North (Y)", "Up (Z)"]);
+    }
+}
+
 #[test]
 fn section_summaries_describe_a_collapsed_vehicle() {
     let mut draft = mapped_gps_draft();
@@ -331,6 +444,12 @@ fn section_summaries_describe_a_collapsed_vehicle() {
     assert_eq!(
         position_summary(&draft, Some("LOCAL_POSITION_NED")),
         "Local NED \u{b7} LOCAL_POSITION_NED \u{b7} georeferenced"
+    );
+
+    draft.pos_mode = PosMode::Enu;
+    assert_eq!(
+        position_summary(&draft, Some("POSE")),
+        "Local ENU \u{b7} POSE \u{b7} georeferenced"
     );
 
     assert_eq!(orientation_summary(&draft, None), "Static");
@@ -982,13 +1101,114 @@ fn a_filter_that_matches_nothing_does_not_claim_the_list_is_empty() {
     );
 }
 
+struct FieldComboProbe {
+    ctx: egui::Context,
+    sel: Option<FieldId>,
+    button: egui::Rect,
+    fields: Vec<(FieldId, String)>,
+}
+
+impl FieldComboProbe {
+    fn new(names: &[&str]) -> Self {
+        let mut probe = Self {
+            ctx: egui::Context::default(),
+            sel: None,
+            button: egui::Rect::NOTHING,
+            fields: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (FieldId(i as u32), (*name).to_owned()))
+                .collect(),
+        };
+        probe.frame(Vec::new());
+        probe
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run_ui(input, |ui| {
+            self.button = ui
+                .scope(|ui| {
+                    super::widgets::field_combo(ui, "probe", &mut self.sel, &self.fields);
+                })
+                .response
+                .rect;
+        });
+        painted_text(&output)
+    }
+
+    fn click(&mut self, pos: egui::Pos2) -> Vec<String> {
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        self.frame(Vec::new());
+        self.frame(Vec::new())
+    }
+
+    fn open(&mut self) -> Vec<String> {
+        self.click(self.button.center())
+    }
+
+    fn type_text(&mut self, text: &str) -> Vec<String> {
+        self.frame(vec![egui::Event::Text(text.to_owned())]);
+        self.frame(Vec::new())
+    }
+}
+
+#[test]
+fn a_field_dropdown_can_be_searched() {
+    let mut probe = FieldComboProbe::new(&["qw", "qx", "qy"]);
+    let painted = probe.open();
+    for text in ["search\u{2026}", "qw", "qx", "qy"] {
+        assert!(painted.iter().any(|t| t == text), "{text}: {painted:?}");
+    }
+
+    let painted = probe.type_text("QX");
+    assert!(painted.iter().any(|t| t == "qx"), "{painted:?}");
+    assert!(!painted.iter().any(|t| t == "qw"), "{painted:?}");
+
+    probe.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(probe.sel, Some(FieldId(1)));
+}
+
+#[test]
+fn a_dismissed_search_starts_empty_the_next_time() {
+    let mut probe = FieldComboProbe::new(&["qw", "qx", "qy"]);
+    probe.open();
+    probe.type_text("qx");
+    let painted = probe.click(egui::pos2(1200.0, 780.0));
+    assert!(!painted.iter().any(|t| t == "qx"), "{painted:?}");
+
+    let painted = probe.open();
+    for text in ["search\u{2026}", "qw", "qx", "qy"] {
+        assert!(painted.iter().any(|t| t == text), "{text}: {painted:?}");
+    }
+}
+
 #[test]
 fn an_empty_field_list_names_the_type_it_has_none_of() {
-    let ctx = egui::Context::default();
-    let mut sel: Option<FieldId> = None;
-    let painted = painted_frame(&ctx, |ui| {
-        super::widgets::field_options(ui, &mut sel, &[]);
-    });
+    let painted = FieldComboProbe::new(&[]).open();
     assert!(
         painted.contains(&"No fields".to_owned()),
         "an empty field list must not render blank, painted: {painted:?}"

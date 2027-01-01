@@ -18,6 +18,7 @@ pub(super) struct ProfileDraft {
     pub(super) north: String,
     pub(super) east: String,
     pub(super) down: String,
+    pub(super) up: String,
     pub(super) lat: String,
     pub(super) lon: String,
     pub(super) alt: String,
@@ -60,6 +61,7 @@ impl Default for ProfileDraft {
             north: String::new(),
             east: String::new(),
             down: String::new(),
+            up: String::new(),
             lat: "lat".to_owned(),
             lon: "lon".to_owned(),
             alt: "alt".to_owned(),
@@ -123,27 +125,20 @@ impl ProfileDraft {
                 draft.north = north.field.clone();
                 draft.east = east.field.clone();
                 draft.down = down.field.clone();
-                match reference {
-                    None => {}
-                    Some(NedRefLayout::Manual {
-                        lat_deg,
-                        lon_deg,
-                        alt_m,
-                    }) => {
-                        draft.ned_has_ref = true;
-                        draft.ned_ref_manual = true;
-                        draft.ref_lat = *lat_deg;
-                        draft.ref_lon = *lon_deg;
-                        draft.ref_alt = *alt_m;
-                    }
-                    Some(NedRefLayout::Fields { lat, lon, alt }) => {
-                        draft.ned_has_ref = true;
-                        draft.ned_ref_manual = false;
-                        draft.ref_lat_f = lat.field.clone();
-                        draft.ref_lon_f = lon.field.clone();
-                        draft.ref_alt_f = alt.field.clone();
-                    }
-                }
+                draft.set_reference(reference.as_ref());
+            }
+            PosLayout::Enu {
+                east,
+                north,
+                up,
+                reference,
+            } => {
+                draft.pos_mode = PosMode::Enu;
+                draft.pos_topic = east.topic.clone();
+                draft.east = east.field.clone();
+                draft.north = north.field.clone();
+                draft.up = up.field.clone();
+                draft.set_reference(reference.as_ref());
             }
             PosLayout::Gps {
                 lat,
@@ -192,27 +187,62 @@ impl ProfileDraft {
         draft
     }
 
+    fn set_reference(&mut self, reference: Option<&NedRefLayout>) {
+        match reference {
+            None => {}
+            Some(NedRefLayout::Manual {
+                lat_deg,
+                lon_deg,
+                alt_m,
+            }) => {
+                self.ned_has_ref = true;
+                self.ned_ref_manual = true;
+                self.ref_lat = *lat_deg;
+                self.ref_lon = *lon_deg;
+                self.ref_alt = *alt_m;
+            }
+            Some(NedRefLayout::Fields { lat, lon, alt }) => {
+                self.ned_has_ref = true;
+                self.ned_ref_manual = false;
+                self.ref_lat_f = lat.field.clone();
+                self.ref_lon_f = lon.field.clone();
+                self.ref_alt_f = alt.field.clone();
+            }
+        }
+    }
+
+    fn reference(&self) -> Result<Option<NedRefLayout>, String> {
+        if !self.ned_has_ref {
+            return Ok(None);
+        }
+        Ok(Some(if self.ned_ref_manual {
+            NedRefLayout::Manual {
+                lat_deg: self.ref_lat,
+                lon_deg: self.ref_lon,
+                alt_m: self.ref_alt,
+            }
+        } else {
+            NedRefLayout::Fields {
+                lat: profile_field_ref(&self.pos_topic, &self.ref_lat_f, "ref latitude")?,
+                lon: profile_field_ref(&self.pos_topic, &self.ref_lon_f, "ref longitude")?,
+                alt: profile_field_ref(&self.pos_topic, &self.ref_alt_f, "ref altitude")?,
+            }
+        }))
+    }
+
     pub(super) fn to_doc(&self, name: &str) -> Result<VehicleProfileDoc, String> {
         let position = match self.pos_mode {
             PosMode::Ned => PosLayout::Ned {
                 north: profile_field_ref(&self.pos_topic, &self.north, "north")?,
                 east: profile_field_ref(&self.pos_topic, &self.east, "east")?,
                 down: profile_field_ref(&self.pos_topic, &self.down, "down")?,
-                reference: if !self.ned_has_ref {
-                    None
-                } else if self.ned_ref_manual {
-                    Some(NedRefLayout::Manual {
-                        lat_deg: self.ref_lat,
-                        lon_deg: self.ref_lon,
-                        alt_m: self.ref_alt,
-                    })
-                } else {
-                    Some(NedRefLayout::Fields {
-                        lat: profile_field_ref(&self.pos_topic, &self.ref_lat_f, "ref latitude")?,
-                        lon: profile_field_ref(&self.pos_topic, &self.ref_lon_f, "ref longitude")?,
-                        alt: profile_field_ref(&self.pos_topic, &self.ref_alt_f, "ref altitude")?,
-                    })
-                },
+                reference: self.reference()?,
+            },
+            PosMode::Enu => PosLayout::Enu {
+                east: profile_field_ref(&self.pos_topic, &self.east, "east")?,
+                north: profile_field_ref(&self.pos_topic, &self.north, "north")?,
+                up: profile_field_ref(&self.pos_topic, &self.up, "up")?,
+                reference: self.reference()?,
             },
             PosMode::Gps => PosLayout::Gps {
                 lat: profile_field_ref(&self.pos_topic, &self.lat, "latitude")?,
@@ -325,15 +355,15 @@ pub(super) fn profile_general_summary(draft: &ProfileDraft) -> String {
 pub(super) fn profile_position_summary(draft: &ProfileDraft) -> String {
     let mut parts = Vec::new();
     match draft.pos_mode {
-        PosMode::Ned => {
-            parts.push("Local NED".to_owned());
+        PosMode::Ned | PosMode::Enu => {
+            parts.push(draft.pos_mode.label().to_owned());
             parts.extend(named(&draft.pos_topic));
             if draft.ned_has_ref {
                 parts.push("georeferenced".to_owned());
             }
         }
         PosMode::Gps => {
-            parts.push("Global GPS".to_owned());
+            parts.push(draft.pos_mode.label().to_owned());
             parts.extend(named(&draft.pos_topic));
             if draft.lat_lon_dege7 {
                 parts.push("degE7".to_owned());

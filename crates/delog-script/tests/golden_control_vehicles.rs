@@ -116,6 +116,7 @@ fn add_vehicle_fields(ids: &mut IdentityRegistry, source: delog_core::identity::
     for (topic_name, fields) in [
         ("GPS", &["lat", "lon", "alt"][..]),
         ("LOCAL", &["north", "east", "down"]),
+        ("POSE", &["x", "y", "z"]),
         ("ATT", &["roll", "pitch", "yaw", "w", "x", "y", "z"]),
     ] {
         let topic = ids.add_topic(source, topic_name).unwrap();
@@ -210,6 +211,38 @@ fn ned_quaternion_geo_and_field_refs_preserve_their_variants() {
         }
     ));
     assert_eq!(orientation, VehicleOrientation::Static);
+}
+
+#[test]
+fn enu_takes_east_north_up_and_an_optional_reference() {
+    let position = |call: &str| {
+        delog_script::control::testing::eval_vehicle_mappings_with_snapshot(
+            vehicle_snapshot(),
+            &format!("pos = {call}\nori = delog.static_ori()"),
+        )
+        .unwrap()
+        .0
+    };
+    let VehiclePosition::Enu {
+        east,
+        north,
+        up,
+        reference: None,
+    } = position("delog.enu('POSE.x', 'POSE.y', 'POSE.z')")
+    else {
+        panic!("expected an ENU position");
+    };
+    assert_eq!(
+        [east.path, north.path, up.path],
+        ["flight/POSE/x", "flight/POSE/y", "flight/POSE/z"]
+    );
+    assert!(matches!(
+        position("delog.enu('POSE.x', 'POSE.y', 'POSE.z', reference=delog.geo(48.5, 2.2, 125.0))"),
+        VehiclePosition::Enu {
+            reference: Some(VehicleNedReference::Manual { lat_deg: 48.5, .. }),
+            ..
+        }
+    ));
 }
 
 #[test]

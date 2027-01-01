@@ -168,6 +168,31 @@ fn marker_origin_and_patch_validation_preserve_messages() {
 }
 
 #[test]
+fn an_enu_position_validates_its_reference() {
+    let field = |path: &str| delog_api::control::ResolvedVehicleField {
+        id: delog_core::identity::FieldId(0),
+        path: path.to_owned(),
+    };
+    let enu = |lat_deg| {
+        VehiclePosition::enu(
+            field("east"),
+            field("north"),
+            field("up"),
+            Some(VehicleNedReference::Manual {
+                lat_deg,
+                lon_deg: 2.0,
+                alt_m: 35.0,
+            }),
+        )
+    };
+    enu(48.0).unwrap().validate().unwrap();
+    assert_eq!(
+        enu(91.0).unwrap_err().to_string(),
+        "lat_deg must be between -90 and 90"
+    );
+}
+
+#[test]
 fn manual_georeferences_validate_latitude_longitude_and_finiteness() {
     assert_eq!(
         VehicleNedReference::manual(91.0, 0.0, 0.0)

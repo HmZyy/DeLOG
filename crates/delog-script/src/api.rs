@@ -447,6 +447,17 @@ impl Delog {
         crate::control::vehicles::ned(&self.snapshot, &north, &east, &down, reference.as_deref())
     }
 
+    #[pyo3(signature = (east, north, up, *, reference=None))]
+    fn enu(
+        &self,
+        east: Bound<'_, PyAny>,
+        north: Bound<'_, PyAny>,
+        up: Bound<'_, PyAny>,
+        reference: Option<PyRef<'_, crate::control::vehicles::GeoReferencePy>>,
+    ) -> PyResult<crate::control::vehicles::VehiclePositionPy> {
+        crate::control::vehicles::enu(&self.snapshot, &east, &north, &up, reference.as_deref())
+    }
+
     fn geo(
         &self,
         lat_deg: f64,

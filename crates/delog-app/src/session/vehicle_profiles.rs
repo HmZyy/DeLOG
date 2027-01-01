@@ -75,25 +75,12 @@ impl VehicleProfileDoc {
                     return Err("vehicle GPS alt_offset_m must be finite".to_owned());
                 }
             }
-            layout::PosLayout::Ned {
-                reference:
-                    Some(layout::NedRefLayout::Manual {
-                        lat_deg,
-                        lon_deg,
-                        alt_m,
-                    }),
-                ..
-            } => {
-                if !lat_deg.is_finite()
-                    || !lon_deg.is_finite()
-                    || !alt_m.is_finite()
-                    || !(-90.0..=90.0).contains(lat_deg)
-                    || !(-180.0..=180.0).contains(lon_deg)
-                {
-                    return Err("vehicle NED georeference is invalid".to_owned());
-                }
+            layout::PosLayout::Ned { reference, .. } => {
+                validate_reference(reference.as_ref(), "NED")?;
             }
-            layout::PosLayout::Ned { .. } => {}
+            layout::PosLayout::Enu { reference, .. } => {
+                validate_reference(reference.as_ref(), "ENU")?;
+            }
         }
         Ok(())
     }
@@ -115,11 +102,46 @@ impl VehicleProfileDoc {
     }
 }
 
+fn validate_reference(reference: Option<&layout::NedRefLayout>, frame: &str) -> Result<(), String> {
+    if let Some(layout::NedRefLayout::Manual {
+        lat_deg,
+        lon_deg,
+        alt_m,
+    }) = reference
+        && (!alt_m.is_finite()
+            || !(-90.0..=90.0).contains(lat_deg)
+            || !(-180.0..=180.0).contains(lon_deg))
+    {
+        return Err(format!("vehicle {frame} georeference is invalid"));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "scripting")]
 fn script_field(field: &layout::FieldRef) -> ProfileFieldRef {
     ProfileFieldRef {
         topic: field.topic.clone(),
         field: field.field.clone(),
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn script_reference(reference: &layout::NedRefLayout) -> ProfileNedReference {
+    match reference {
+        layout::NedRefLayout::Manual {
+            lat_deg,
+            lon_deg,
+            alt_m,
+        } => ProfileNedReference::Manual {
+            lat_deg: *lat_deg,
+            lon_deg: *lon_deg,
+            alt_m: *alt_m,
+        },
+        layout::NedRefLayout::Fields { lat, lon, alt } => ProfileNedReference::Fields {
+            lat: script_field(lat),
+            lon: script_field(lon),
+            alt: script_field(alt),
+        },
     }
 }
 
@@ -135,22 +157,18 @@ fn script_position(position: &layout::PosLayout) -> ProfilePosition {
             north: script_field(north),
             east: script_field(east),
             down: script_field(down),
-            reference: reference.as_ref().map(|reference| match reference {
-                layout::NedRefLayout::Manual {
-                    lat_deg,
-                    lon_deg,
-                    alt_m,
-                } => ProfileNedReference::Manual {
-                    lat_deg: *lat_deg,
-                    lon_deg: *lon_deg,
-                    alt_m: *alt_m,
-                },
-                layout::NedRefLayout::Fields { lat, lon, alt } => ProfileNedReference::Fields {
-                    lat: script_field(lat),
-                    lon: script_field(lon),
-                    alt: script_field(alt),
-                },
-            }),
+            reference: reference.as_ref().map(script_reference),
+        },
+        layout::PosLayout::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => ProfilePosition::Enu {
+            east: script_field(east),
+            north: script_field(north),
+            up: script_field(up),
+            reference: reference.as_ref().map(script_reference),
         },
         layout::PosLayout::Gps {
             lat,
@@ -490,6 +508,53 @@ mod tests {
                 ..
             } if topic == "ATTITUDE" && field == "yaw"
         ));
+    }
+
+    fn enu_doc(reference: Option<crate::config::layout::doc::NedRefLayout>) -> VehicleProfileDoc {
+        let mut doc = sample_doc();
+        doc.vehicle.position = PosLayout::Enu {
+            east: field("POSE", "x"),
+            north: field("POSE", "y"),
+            up: field("POSE", "z"),
+            reference,
+        };
+        doc
+    }
+
+    #[test]
+    fn an_enu_profile_rejects_an_invalid_manual_reference() {
+        use crate::config::layout::doc::NedRefLayout;
+
+        let manual = |lat_deg| {
+            Some(NedRefLayout::Manual {
+                lat_deg,
+                lon_deg: 2.0,
+                alt_m: 35.0,
+            })
+        };
+        assert_eq!(enu_doc(None).validate(), Ok(()));
+        assert_eq!(enu_doc(manual(48.0)).validate(), Ok(()));
+        assert_eq!(
+            enu_doc(manual(91.0)).validate(),
+            Err("vehicle ENU georeference is invalid".to_owned())
+        );
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn an_enu_profile_converts_to_a_script_payload() {
+        let position = enu_doc(None).to_script_info().position;
+        assert_eq!(position.kind(), "enu");
+        let ProfilePosition::Enu {
+            east,
+            north,
+            up,
+            reference: None,
+        } = position
+        else {
+            panic!("expected an ENU position");
+        };
+        assert_eq!([east.field, north.field, up.field], ["x", "y", "z"]);
     }
 
     #[test]

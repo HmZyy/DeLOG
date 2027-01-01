@@ -1355,7 +1355,7 @@ fn scene3d_tab(
 
             ui.label("Ignore initial invalid positions").on_hover_text(
                 "Ignore leading samples with zero latitude or longitude, and leading altitudes \
-                 that jump before the estimator settles. NED positions are unaffected.",
+                 that jump before the estimator settles. NED and ENU positions are unaffected.",
             );
             ui.checkbox(&mut s.ignore_initial_invalid_position, "");
             ui.end_row();

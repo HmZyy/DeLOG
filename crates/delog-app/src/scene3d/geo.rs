@@ -96,6 +96,10 @@ pub fn ned_to_render(ned: Vec3) -> Vec3 {
     Vec3::new(ned.y, -ned.z, -ned.x)
 }
 
+pub fn enu_to_render(enu: Vec3) -> Vec3 {
+    Vec3::new(enu.x, enu.z, -enu.y)
+}
+
 pub fn ned_to_render_mat3() -> Mat3 {
     Mat3::from_cols(
         Vec3::new(0.0, 0.0, -1.0),
