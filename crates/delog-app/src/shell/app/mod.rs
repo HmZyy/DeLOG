@@ -670,6 +670,7 @@ pub struct DelogApp {
     settings_dialog: SettingsDialog,
     tile_manager: Option<TileManager>,
     tile_manager_error: Option<String>,
+    frames: crate::imaging::loader::FrameLoader,
     theme_needs_apply: bool,
     pending_layout: Option<PendingLayout>,
     deferred_layout_doc: Option<LayoutDoc>,
@@ -841,6 +842,7 @@ impl DelogApp {
             settings_dialog: SettingsDialog::default(),
             tile_manager,
             tile_manager_error,
+            frames: crate::imaging::loader::FrameLoader::new(cc.egui_ctx.clone()),
             theme_needs_apply: false,
             pending_layout: None,
             deferred_layout_doc: None,
@@ -1558,6 +1560,11 @@ impl DelogApp {
             },
             traces,
         }
+    }
+
+    fn close_source(&mut self, source: delog_core::identity::SourceId) {
+        self.session.remove_source(source);
+        self.frames.forget(source);
     }
 
     fn push_log(&mut self, pending: PendingLog) {
@@ -2320,7 +2327,7 @@ impl DelogApp {
                 CommandId::SyncSources => self.sync_window = SyncWindow::open(snapshot),
                 CommandId::CloseAllSources => {
                     for source in open_source_ids(snapshot) {
-                        self.session.remove_source(source);
+                        self.close_source(source);
                     }
                 }
                 CommandId::DisconnectLive => {
@@ -2443,14 +2450,10 @@ impl DelogApp {
                     }
                 }
                 CommandId::StepLeft | CommandId::StepRight => {
-                    let reference = self.workspace.focused_first_field();
                     let right = id == CommandId::StepRight;
-                    let target = crate::plotting::timeline::step_target(
-                        snapshot,
-                        reference,
-                        self.playback.t_us,
-                        right,
-                    );
+                    let target = self
+                        .workspace
+                        .step_target(snapshot, self.playback.t_us, right);
                     self.playback.scrub(target, range);
                 }
                 CommandId::AddMarker => {
@@ -3043,7 +3046,7 @@ impl DelogApp {
             self.session.set_source_offset(source, offset_us);
         }
         if let Some(source) = response.remove_source {
-            self.session.remove_source(source);
+            self.close_source(source);
         }
         if let Some(source) = response.inspect_source
             && !self.source_metadata_dialogs.contains(&source)

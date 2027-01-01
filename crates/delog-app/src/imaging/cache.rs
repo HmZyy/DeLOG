@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use delog_core::identity::SourceId;
 
+use super::decode::Picture;
 use super::loader::{FrameKey, FrameResult};
 
 const ENTRY_OVERHEAD: usize = 256;
@@ -27,6 +29,16 @@ impl FrameCache {
 
     pub fn contains(&self, key: &FrameKey) -> bool {
         self.entries.contains_key(key)
+    }
+
+    pub fn newest_between(&self, before: &FrameKey, after: usize) -> Option<(usize, Arc<Picture>)> {
+        self.entries
+            .iter()
+            .filter(|(key, _)| (key.source, key.topic) == (before.source, before.topic))
+            .filter(|(key, _)| after < key.index && key.index < before.index)
+            .filter_map(|(key, (result, _))| Some((key.index, result.as_ref().ok()?)))
+            .max_by_key(|(index, _)| *index)
+            .map(|(index, picture)| (index, Arc::clone(picture)))
     }
 
     pub fn get(&mut self, key: &FrameKey) -> Option<FrameResult> {

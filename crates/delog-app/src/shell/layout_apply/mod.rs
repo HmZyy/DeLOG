@@ -190,6 +190,7 @@ fn node_to_layout(
                 .map(annotation_to_layout)
                 .collect(),
         }),
+        egui_tiles::Tile::Pane(Pane::Image(_)) => None,
         egui_tiles::Tile::Pane(Pane::Scene3D(scene)) => Some(LayoutNode::Scene3d(SceneLayout {
             camera: CameraLayout {
                 yaw: scene.camera.yaw,

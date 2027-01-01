@@ -1770,3 +1770,44 @@ fn a_placeholder_workspace_holds_no_panes() {
     assert_eq!(placeholder.fields().count(), 0);
     assert!(placeholder.tree.root().is_none());
 }
+
+#[test]
+fn an_image_opens_beside_the_plots_and_steps_by_frame_only_while_focused() {
+    let (snapshot, topic) = image_pane::tests::image_snapshot(0, &[1000, 2000, 3000]);
+    let mut workspace = Workspace::new();
+    workspace.open_image(topic, "cam.image", None);
+    assert_eq!(workspace.plot_panes().count(), 1);
+    assert_eq!(workspace.focused_image(), Some(topic));
+    assert_eq!(workspace.step_target(&snapshot, 1000, true), 2000);
+
+    workspace.focused = Some(plot_tile_ids(&workspace)[0]);
+    assert_eq!(workspace.focused_image(), None);
+    let plain = crate::plotting::timeline::step_target(&snapshot, None, 1000, true);
+    assert_eq!(workspace.step_target(&snapshot, 1000, true), plain);
+}
+
+#[test]
+fn an_image_can_open_at_the_edge_of_a_plot() {
+    let (_, topic) = image_pane::tests::image_snapshot(0, &[1000]);
+    let mut workspace = Workspace::new();
+    let plot = plot_tile_ids(&workspace)[0];
+    workspace.open_image(topic, "cam.image", Some((plot, DropEdge::Left)));
+    let root = workspace.tree.root().unwrap();
+    let Some(egui_tiles::Tile::Container(container)) = workspace.tree.tiles.get(root) else {
+        panic!("the root should be a split");
+    };
+    let children: Vec<_> = container.children().copied().collect();
+    assert_eq!(children, [workspace.focused.unwrap(), plot]);
+}
+
+#[test]
+fn closing_the_last_plot_keeps_an_open_image() {
+    let (_, topic) = image_pane::tests::image_snapshot(0, &[1000]);
+    let mut workspace = Workspace::new();
+    workspace.open_image(topic, "cam.image", None);
+    let image = workspace.focused.unwrap();
+    workspace.close_plot(plot_tile_ids(&workspace)[0]);
+    assert_eq!(workspace.focused_image(), Some(topic));
+    workspace.close_plot(image);
+    assert_eq!(workspace.plot_panes().count(), 1);
+}
