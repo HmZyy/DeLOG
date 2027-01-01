@@ -35,7 +35,7 @@ pub(super) fn searchable_combo<T: PartialEq + Copy>(
             .wrap_mode(egui::TextWrapMode::Truncate),
     );
     let popup_width = button.rect.width();
-    egui::Popup::from_toggle_button_response(&button)
+    let popup = egui::Popup::from_toggle_button_response(&button)
         .id(button.id.with("popup"))
         .width(popup_width)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -43,7 +43,17 @@ pub(super) fn searchable_combo<T: PartialEq + Copy>(
             ui.set_min_width(popup_width);
             combo_list(ui, filter_id, highlight_id, sel, items, plural);
         });
+    if popup.is_none() {
+        clear_search(ui, filter_id, highlight_id);
+    }
     *sel != before
+}
+
+fn clear_search(ui: &egui::Ui, filter_id: egui::Id, highlight_id: egui::Id) {
+    ui.memory_mut(|m| {
+        m.data.remove::<String>(filter_id);
+        m.data.remove::<usize>(highlight_id);
+    });
 }
 
 pub(super) fn combo_list<T: PartialEq + Copy>(
@@ -134,24 +144,7 @@ pub(super) fn combo_list<T: PartialEq + Copy>(
         });
 
     if chose {
-        ui.memory_mut(|m| {
-            m.data.remove::<String>(filter_id);
-            m.data.remove::<usize>(highlight_id);
-        });
-    }
-}
-
-pub(super) fn field_options(
-    ui: &mut egui::Ui,
-    sel: &mut Option<FieldId>,
-    fields: &[(FieldId, String)],
-) {
-    if fields.is_empty() {
-        ui.weak(crate::ui::empty::no_items("fields"));
-        return;
-    }
-    for (id, name) in fields {
-        ui.selectable_value(sel, Some(*id), name);
+        clear_search(ui, filter_id, highlight_id);
     }
 }
 
@@ -161,10 +154,7 @@ pub(super) fn field_combo(
     sel: &mut Option<FieldId>,
     fields: &[(FieldId, String)],
 ) {
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(combo_label(fields, sel))
-        .width(control_width(ui))
-        .show_ui(ui, |ui| field_options(ui, sel, fields));
+    searchable_combo(ui, salt, sel, fields, "fields");
 }
 
 pub(super) fn choose_custom_glb_path(current_path: &str) -> Option<String> {

@@ -1101,13 +1101,114 @@ fn a_filter_that_matches_nothing_does_not_claim_the_list_is_empty() {
     );
 }
 
+struct FieldComboProbe {
+    ctx: egui::Context,
+    sel: Option<FieldId>,
+    button: egui::Rect,
+    fields: Vec<(FieldId, String)>,
+}
+
+impl FieldComboProbe {
+    fn new(names: &[&str]) -> Self {
+        let mut probe = Self {
+            ctx: egui::Context::default(),
+            sel: None,
+            button: egui::Rect::NOTHING,
+            fields: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (FieldId(i as u32), (*name).to_owned()))
+                .collect(),
+        };
+        probe.frame(Vec::new());
+        probe
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run_ui(input, |ui| {
+            self.button = ui
+                .scope(|ui| {
+                    super::widgets::field_combo(ui, "probe", &mut self.sel, &self.fields);
+                })
+                .response
+                .rect;
+        });
+        painted_text(&output)
+    }
+
+    fn click(&mut self, pos: egui::Pos2) -> Vec<String> {
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        self.frame(Vec::new());
+        self.frame(Vec::new())
+    }
+
+    fn open(&mut self) -> Vec<String> {
+        self.click(self.button.center())
+    }
+
+    fn type_text(&mut self, text: &str) -> Vec<String> {
+        self.frame(vec![egui::Event::Text(text.to_owned())]);
+        self.frame(Vec::new())
+    }
+}
+
+#[test]
+fn a_field_dropdown_can_be_searched() {
+    let mut probe = FieldComboProbe::new(&["qw", "qx", "qy"]);
+    let painted = probe.open();
+    for text in ["search\u{2026}", "qw", "qx", "qy"] {
+        assert!(painted.iter().any(|t| t == text), "{text}: {painted:?}");
+    }
+
+    let painted = probe.type_text("QX");
+    assert!(painted.iter().any(|t| t == "qx"), "{painted:?}");
+    assert!(!painted.iter().any(|t| t == "qw"), "{painted:?}");
+
+    probe.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(probe.sel, Some(FieldId(1)));
+}
+
+#[test]
+fn a_dismissed_search_starts_empty_the_next_time() {
+    let mut probe = FieldComboProbe::new(&["qw", "qx", "qy"]);
+    probe.open();
+    probe.type_text("qx");
+    let painted = probe.click(egui::pos2(1200.0, 780.0));
+    assert!(!painted.iter().any(|t| t == "qx"), "{painted:?}");
+
+    let painted = probe.open();
+    for text in ["search\u{2026}", "qw", "qx", "qy"] {
+        assert!(painted.iter().any(|t| t == text), "{text}: {painted:?}");
+    }
+}
+
 #[test]
 fn an_empty_field_list_names_the_type_it_has_none_of() {
-    let ctx = egui::Context::default();
-    let mut sel: Option<FieldId> = None;
-    let painted = painted_frame(&ctx, |ui| {
-        super::widgets::field_options(ui, &mut sel, &[]);
-    });
+    let painted = FieldComboProbe::new(&[]).open();
     assert!(
         painted.contains(&"No fields".to_owned()),
         "an empty field list must not render blank, painted: {painted:?}"
