@@ -22,7 +22,7 @@ impl Candidate {
         (i128::from(value) * i128::from(self.scale)).div_euclid(1000) as i64
     }
 
-    fn nanos(&self, value: Value) -> Option<i128> {
+    pub fn nanos(&self, value: Value) -> Option<i128> {
         let value = match value {
             Value::Int(value) => i128::from(value),
             Value::UInt(value) => i128::from(value),

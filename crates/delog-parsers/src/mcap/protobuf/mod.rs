@@ -1,8 +1,8 @@
 pub mod schema;
 
-mod decode;
-mod element_time;
-mod plan;
+pub(super) mod decode;
+pub(super) mod element_time;
+pub(super) mod plan;
 mod table;
 
 use delog_core::diagnostics::Diag;
@@ -11,6 +11,7 @@ use delog_core::ingest::ParsedBatch;
 use delog_core::schema::SchemaError;
 use prost_reflect::MessageDescriptor;
 
+use super::images::{FrameIndexer, ImageShape, IndexedImages, RecordPosition};
 use super::{BATCH_ROWS, DIAG_INTERVAL};
 
 use self::decode::Scratch;
@@ -25,6 +26,7 @@ pub struct ProtobufChannel {
     plan: MessagePlan,
     scratch: Scratch,
     tables: Vec<Table>,
+    images: Option<(ImageShape, FrameIndexer)>,
     bad: u64,
     last_error: String,
 }
@@ -33,6 +35,7 @@ pub struct ProtobufChannel {
 pub struct Output {
     pub batches: Vec<ParsedBatch>,
     pub diags: Vec<Diag>,
+    pub images: Option<IndexedImages>,
 }
 
 impl ProtobufChannel {
@@ -50,6 +53,8 @@ impl ProtobufChannel {
         Ok(Self {
             topic: topic.to_owned(),
             scratch: Scratch::new(&plan),
+            images: ImageShape::detect(message, &plan.tables[0])
+                .map(|shape| (shape, FrameIndexer::default())),
             plan,
             tables,
             bad: 0,
@@ -66,7 +71,13 @@ impl ProtobufChannel {
         })
     }
 
-    pub fn append(&mut self, time: MessageTime, data: &[u8], source: SourceId) -> Output {
+    pub fn append(
+        &mut self,
+        time: MessageTime,
+        position: RecordPosition,
+        data: &[u8],
+        source: SourceId,
+    ) -> Output {
         let mut out = Output::default();
         if let Err(error) = self.scratch.decode(&self.plan, data) {
             self.bad += 1;
@@ -75,6 +86,11 @@ impl ProtobufChannel {
                 out.diags.push(self.bad_payload());
             }
             return out;
+        }
+        if let Some((shape, indexer)) = &mut self.images
+            && let Some(frame) = shape.read(data, &self.scratch.tables[0].slots)
+        {
+            indexer.push(position, time, frame);
         }
         for (table, scratch) in self.tables.iter_mut().zip(&self.scratch.tables) {
             table.append(time, scratch, data);
@@ -93,6 +109,9 @@ impl ProtobufChannel {
         let mut out = Output::default();
         if self.bad > 1 && !self.bad.is_multiple_of(DIAG_INTERVAL) {
             out.diags.push(self.bad_payload());
+        }
+        if let Some((_, indexer)) = self.images {
+            out.images = indexer.finish(self.tables[0].name());
         }
         for &(table, slot) in &self.scratch.out_of_range_times {
             out.diags.push(Diag::warning(
