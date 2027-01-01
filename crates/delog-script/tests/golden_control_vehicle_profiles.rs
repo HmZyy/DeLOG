@@ -117,6 +117,18 @@ fn profile_fixture(name: String) -> VehicleProfileInfo {
                 degrees: true,
             };
         }
+        "enu" => {
+            profile.position = ProfilePosition::Enu {
+                east: field("POSE", "x"),
+                north: field("POSE", "y"),
+                up: field("POSE", "z"),
+                reference: Some(ProfileNedReference::Manual {
+                    lat_deg: 48.5,
+                    lon_deg: 2.2,
+                    alt_m: 125.0,
+                }),
+            };
+        }
         "ned-fields-quat" => {
             profile.position = ProfilePosition::Ned {
                 north: field("LOCAL", "north"),
@@ -253,6 +265,25 @@ fn invalid_profile_names_fail_before_a_round_trip() {
         assert!(error.contains("ValueError"), "{error}");
         assert!(host.taken().is_empty());
     }
+}
+
+#[test]
+fn a_loaded_enu_profile_exposes_its_axes_and_reference() {
+    delog_script::control::testing::eval_with_host_and_snapshot(
+        Arc::new(ProfileHost::default()),
+        vehicle_snapshot(),
+        "position = delog.vehicle_profiles.load('enu').position\n\
+         assert position.kind == 'enu'\n\
+         assert position.east.field == 'x'\n\
+         assert position.north.field == 'y'\n\
+         assert position.up.field == 'z'\n\
+         assert position.down is None\n\
+         assert position.lat is None\n\
+         assert position.alt_mm is None\n\
+         assert position.reference.lat_deg == 48.5\n\
+         assert delog.vehicle_profiles.load('ned-euler').position.up is None",
+    )
+    .unwrap();
 }
 
 #[test]

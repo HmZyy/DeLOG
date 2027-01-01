@@ -223,6 +223,12 @@ pub enum PosLayout {
         down: FieldRef,
         reference: Option<NedRefLayout>,
     },
+    Enu {
+        east: FieldRef,
+        north: FieldRef,
+        up: FieldRef,
+        reference: Option<NedRefLayout>,
+    },
     Gps {
         lat: FieldRef,
         lon: FieldRef,
@@ -664,6 +670,21 @@ fn collect_pos_field_choices(
                 choices.insert(alt.clone(), source);
             }
         }
+        PosLayout::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => {
+            choices.insert(east.clone(), source);
+            choices.insert(north.clone(), source);
+            choices.insert(up.clone(), source);
+            if let Some(NedRefLayout::Fields { lat, lon, alt }) = reference {
+                choices.insert(lat.clone(), source);
+                choices.insert(lon.clone(), source);
+                choices.insert(alt.clone(), source);
+            }
+        }
         PosLayout::Gps { lat, lon, alt, .. } => {
             choices.insert(lat.clone(), source);
             choices.insert(lon.clone(), source);
@@ -725,6 +746,21 @@ fn collect_pos_field_refs(pos: &PosLayout, resolver: &mut Resolver<'_>) {
             let _ = resolver.resolve(north);
             let _ = resolver.resolve(east);
             let _ = resolver.resolve(down);
+            if let Some(NedRefLayout::Fields { lat, lon, alt }) = reference {
+                let _ = resolver.resolve(lat);
+                let _ = resolver.resolve(lon);
+                let _ = resolver.resolve(alt);
+            }
+        }
+        PosLayout::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => {
+            let _ = resolver.resolve(east);
+            let _ = resolver.resolve(north);
+            let _ = resolver.resolve(up);
             if let Some(NedRefLayout::Fields { lat, lon, alt }) = reference {
                 let _ = resolver.resolve(lat);
                 let _ = resolver.resolve(lon);
@@ -906,8 +942,46 @@ fn first_resolved_source(v: &VehicleLayout, resolver: &mut Resolver<'_>) -> Opti
 fn first_vehicle_field(v: &VehicleLayout) -> Option<&FieldRef> {
     match &v.position {
         PosLayout::Ned { north, .. } => Some(north),
+        PosLayout::Enu { east, .. } => Some(east),
         PosLayout::Gps { lat, .. } => Some(lat),
     }
+}
+
+fn reference_to_layout(reference: &NedReference, snapshot: &StoreSnapshot) -> Option<NedRefLayout> {
+    Some(match reference {
+        NedReference::Manual(r) => NedRefLayout::Manual {
+            lat_deg: r.lat_deg,
+            lon_deg: r.lon_deg,
+            alt_m: r.alt_m,
+        },
+        NedReference::Fields { lat, lon, alt } => NedRefLayout::Fields {
+            lat: field_ref(snapshot, *lat)?,
+            lon: field_ref(snapshot, *lon)?,
+            alt: field_ref(snapshot, *alt)?,
+        },
+    })
+}
+
+fn reference_from_layout(
+    reference: &NedRefLayout,
+    resolver: &mut Resolver<'_>,
+) -> Option<NedReference> {
+    Some(match reference {
+        NedRefLayout::Manual {
+            lat_deg,
+            lon_deg,
+            alt_m,
+        } => NedReference::Manual(GeoRef {
+            lat_deg: *lat_deg,
+            lon_deg: *lon_deg,
+            alt_m: *alt_m,
+        }),
+        NedRefLayout::Fields { lat, lon, alt } => NedReference::Fields {
+            lat: resolver.resolve(lat)?,
+            lon: resolver.resolve(lon)?,
+            alt: resolver.resolve(alt)?,
+        },
+    })
 }
 
 fn pos_to_layout(pos: &PosMapping, snapshot: &StoreSnapshot) -> Option<PosLayout> {
@@ -923,16 +997,21 @@ fn pos_to_layout(pos: &PosMapping, snapshot: &StoreSnapshot) -> Option<PosLayout
             down: field_ref(snapshot, *down)?,
             reference: match reference {
                 None => None,
-                Some(NedReference::Manual(r)) => Some(NedRefLayout::Manual {
-                    lat_deg: r.lat_deg,
-                    lon_deg: r.lon_deg,
-                    alt_m: r.alt_m,
-                }),
-                Some(NedReference::Fields { lat, lon, alt }) => Some(NedRefLayout::Fields {
-                    lat: field_ref(snapshot, *lat)?,
-                    lon: field_ref(snapshot, *lon)?,
-                    alt: field_ref(snapshot, *alt)?,
-                }),
+                Some(reference) => Some(reference_to_layout(reference, snapshot)?),
+            },
+        }),
+        PosMapping::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => Some(PosLayout::Enu {
+            east: field_ref(snapshot, *east)?,
+            north: field_ref(snapshot, *north)?,
+            up: field_ref(snapshot, *up)?,
+            reference: match reference {
+                None => None,
+                Some(reference) => Some(reference_to_layout(reference, snapshot)?),
             },
         }),
         PosMapping::Gps {
@@ -966,20 +1045,21 @@ fn pos_from_layout(pos: &PosLayout, resolver: &mut Resolver<'_>) -> Option<PosMa
             down: resolver.resolve(down)?,
             reference: match reference {
                 None => None,
-                Some(NedRefLayout::Manual {
-                    lat_deg,
-                    lon_deg,
-                    alt_m,
-                }) => Some(NedReference::Manual(GeoRef {
-                    lat_deg: *lat_deg,
-                    lon_deg: *lon_deg,
-                    alt_m: *alt_m,
-                })),
-                Some(NedRefLayout::Fields { lat, lon, alt }) => Some(NedReference::Fields {
-                    lat: resolver.resolve(lat)?,
-                    lon: resolver.resolve(lon)?,
-                    alt: resolver.resolve(alt)?,
-                }),
+                Some(reference) => Some(reference_from_layout(reference, resolver)?),
+            },
+        }),
+        PosLayout::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => Some(PosMapping::Enu {
+            east: resolver.resolve(east)?,
+            north: resolver.resolve(north)?,
+            up: resolver.resolve(up)?,
+            reference: match reference {
+                None => None,
+                Some(reference) => Some(reference_from_layout(reference, resolver)?),
             },
         }),
         PosLayout::Gps {

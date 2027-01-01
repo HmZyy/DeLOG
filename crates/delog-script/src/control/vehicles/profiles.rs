@@ -184,7 +184,9 @@ impl ProfilePositionPy {
     #[getter]
     fn north(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
-            ProfilePosition::Ned { north, .. } => Some(profile_field(north)),
+            ProfilePosition::Ned { north, .. } | ProfilePosition::Enu { north, .. } => {
+                Some(profile_field(north))
+            }
             ProfilePosition::Gps { .. } => None,
         }
     }
@@ -192,7 +194,9 @@ impl ProfilePositionPy {
     #[getter]
     fn east(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
-            ProfilePosition::Ned { east, .. } => Some(profile_field(east)),
+            ProfilePosition::Ned { east, .. } | ProfilePosition::Enu { east, .. } => {
+                Some(profile_field(east))
+            }
             ProfilePosition::Gps { .. } => None,
         }
     }
@@ -201,14 +205,24 @@ impl ProfilePositionPy {
     fn down(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
             ProfilePosition::Ned { down, .. } => Some(profile_field(down)),
-            ProfilePosition::Gps { .. } => None,
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn up(&self) -> Option<ProfileFieldPy> {
+        match &self.0 {
+            ProfilePosition::Enu { up, .. } => Some(profile_field(up)),
+            _ => None,
         }
     }
 
     #[getter]
     fn reference(&self) -> Option<ProfileNedReferencePy> {
         match &self.0 {
-            ProfilePosition::Ned { reference, .. } => reference.clone().map(ProfileNedReferencePy),
+            ProfilePosition::Ned { reference, .. } | ProfilePosition::Enu { reference, .. } => {
+                reference.clone().map(ProfileNedReferencePy)
+            }
             ProfilePosition::Gps { .. } => None,
         }
     }
@@ -217,7 +231,7 @@ impl ProfilePositionPy {
     fn lat(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
             ProfilePosition::Gps { lat, .. } => Some(profile_field(lat)),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 
@@ -225,7 +239,7 @@ impl ProfilePositionPy {
     fn lon(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
             ProfilePosition::Gps { lon, .. } => Some(profile_field(lon)),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 
@@ -233,7 +247,7 @@ impl ProfilePositionPy {
     fn alt(&self) -> Option<ProfileFieldPy> {
         match &self.0 {
             ProfilePosition::Gps { alt, .. } => Some(profile_field(alt)),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 
@@ -241,7 +255,7 @@ impl ProfilePositionPy {
     fn dege7(&self) -> Option<bool> {
         match self.0 {
             ProfilePosition::Gps { lat_lon_dege7, .. } => Some(lat_lon_dege7),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 
@@ -249,7 +263,7 @@ impl ProfilePositionPy {
     fn alt_mm(&self) -> Option<bool> {
         match self.0 {
             ProfilePosition::Gps { alt_mm, .. } => Some(alt_mm),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 
@@ -257,7 +271,7 @@ impl ProfilePositionPy {
     fn alt_offset_m(&self) -> Option<f64> {
         match self.0 {
             ProfilePosition::Gps { alt_offset_m, .. } => Some(alt_offset_m),
-            ProfilePosition::Ned { .. } => None,
+            _ => None,
         }
     }
 }

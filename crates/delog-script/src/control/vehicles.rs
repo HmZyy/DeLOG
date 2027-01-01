@@ -415,6 +415,23 @@ pub(crate) fn ned(
     .map_err(crate::errors::value)
 }
 
+pub(crate) fn enu(
+    snapshot: &StoreSnapshot,
+    east: &Bound<'_, PyAny>,
+    north: &Bound<'_, PyAny>,
+    up: &Bound<'_, PyAny>,
+    reference: Option<&GeoReferencePy>,
+) -> PyResult<VehiclePositionPy> {
+    VehiclePosition::enu(
+        resolve_field(snapshot, east)?,
+        resolve_field(snapshot, north)?,
+        resolve_field(snapshot, up)?,
+        reference.map(|reference| reference.0.clone()),
+    )
+    .map(VehiclePositionPy)
+    .map_err(crate::errors::value)
+}
+
 pub(crate) fn geo(lat_deg: f64, lon_deg: f64, alt_m: f64) -> PyResult<GeoReferencePy> {
     VehicleNedReference::manual(lat_deg, lon_deg, alt_m)
         .map(GeoReferencePy)

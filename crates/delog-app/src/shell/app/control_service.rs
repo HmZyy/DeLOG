@@ -175,12 +175,32 @@ fn vehicle_infos(
         .collect()
 }
 
+fn script_reference(
+    snapshot: &StoreSnapshot,
+    reference: &crate::scene3d::vehicle::NedReference,
+) -> Result<ScriptNedReference, String> {
+    use crate::scene3d::vehicle::NedReference;
+
+    match reference {
+        NedReference::Manual(reference) => Ok(ScriptNedReference::Manual {
+            lat_deg: reference.lat_deg,
+            lon_deg: reference.lon_deg,
+            alt_m: reference.alt_m,
+        }),
+        NedReference::Fields { lat, lon, alt } => Ok(ScriptNedReference::Fields {
+            lat: resolved_field(snapshot, *lat)?,
+            lon: resolved_field(snapshot, *lon)?,
+            alt: resolved_field(snapshot, *alt)?,
+        }),
+    }
+}
+
 fn vehicle_info(
     vehicle: &crate::scene3d::vehicle::VehicleConfig,
     index: usize,
     snapshot: &StoreSnapshot,
 ) -> Result<VehicleInfo, String> {
-    use crate::scene3d::vehicle::{NedReference, OriMapping, PosMapping};
+    use crate::scene3d::vehicle::{OriMapping, PosMapping};
 
     let position = match &vehicle.pos {
         PosMapping::Ned {
@@ -194,20 +214,21 @@ fn vehicle_info(
             down: resolved_field(snapshot, *down)?,
             reference: reference
                 .as_ref()
-                .map(|reference| -> Result<ScriptNedReference, String> {
-                    match reference {
-                        NedReference::Manual(reference) => Ok(ScriptNedReference::Manual {
-                            lat_deg: reference.lat_deg,
-                            lon_deg: reference.lon_deg,
-                            alt_m: reference.alt_m,
-                        }),
-                        NedReference::Fields { lat, lon, alt } => Ok(ScriptNedReference::Fields {
-                            lat: resolved_field(snapshot, *lat)?,
-                            lon: resolved_field(snapshot, *lon)?,
-                            alt: resolved_field(snapshot, *alt)?,
-                        }),
-                    }
-                })
+                .map(|reference| script_reference(snapshot, reference))
+                .transpose()?,
+        },
+        PosMapping::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => VehiclePosition::Enu {
+            east: resolved_field(snapshot, *east)?,
+            north: resolved_field(snapshot, *north)?,
+            up: resolved_field(snapshot, *up)?,
+            reference: reference
+                .as_ref()
+                .map(|reference| script_reference(snapshot, reference))
                 .transpose()?,
         },
         PosMapping::Gps {
@@ -1800,6 +1821,37 @@ mod tests {
     }
 
     #[test]
+    fn an_enu_vehicle_reads_back_as_it_was_added() {
+        let mut harness = VehicleHarness::new(vehicle_snapshot_for(&["flight"]));
+        let mut spec = harness.gps_spec("flight", "Vehicle");
+        let VehiclePosition::Gps { lat, lon, alt, .. } = spec.position.clone() else {
+            panic!("expected the GPS fixture");
+        };
+        for reference in [
+            None,
+            Some(ScriptNedReference::Manual {
+                lat_deg: 48.0,
+                lon_deg: 2.0,
+                alt_m: 35.0,
+            }),
+            Some(ScriptNedReference::Fields {
+                lat: lat.clone(),
+                lon: lon.clone(),
+                alt: alt.clone(),
+            }),
+        ] {
+            spec.position = VehiclePosition::Enu {
+                east: lat.clone(),
+                north: lon.clone(),
+                up: alt.clone(),
+                reference,
+            };
+            let info = harness.add(spec.clone()).unwrap();
+            assert_eq!(info.spec.position, spec.position);
+        }
+    }
+
+    #[test]
     fn a_mapping_field_from_another_source_is_rejected_atomically() {
         let mut harness = VehicleHarness::new(vehicle_snapshot_for(&["flight_a", "flight_b"]));
         let mut spec = harness.gps_spec("flight_a", "Vehicle");
@@ -1811,7 +1863,7 @@ mod tests {
                     path: "flight_b/GPS/alt".into(),
                 };
             }
-            VehiclePosition::Ned { .. } => panic!("GPS fixture returned NED"),
+            position => panic!("GPS fixture returned {position:?}"),
         }
         let error = harness.apply(VehicleRequest::Add(spec)).unwrap_err();
         assert!(error.contains("flight_b/GPS/alt"), "{error}");

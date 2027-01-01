@@ -158,6 +158,7 @@ Other mapping constructors are:
 
 ```python
 delog.ned(north, east, down, reference=None)
+delog.enu(east, north, up, reference=None)
 delog.geo(lat_deg, lon_deg, alt_m)
 delog.geo_fields(lat, lon, alt)
 delog.quat(w, x, y, z)

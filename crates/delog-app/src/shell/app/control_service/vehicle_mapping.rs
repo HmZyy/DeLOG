@@ -70,12 +70,46 @@ pub(super) fn resolved_field(
     })
 }
 
+fn app_reference(
+    snapshot: &StoreSnapshot,
+    source: SourceId,
+    reference: ScriptNedReference,
+    frame: &str,
+) -> Result<crate::scene3d::vehicle::NedReference, String> {
+    use crate::scene3d::vehicle::{GeoRef, NedReference};
+
+    match reference {
+        ScriptNedReference::Manual {
+            lat_deg,
+            lon_deg,
+            alt_m,
+        } => {
+            if !alt_m.is_finite()
+                || !(-90.0..=90.0).contains(&lat_deg)
+                || !(-180.0..=180.0).contains(&lon_deg)
+            {
+                return Err(format!("vehicle {frame} georeference is invalid"));
+            }
+            Ok(NedReference::Manual(GeoRef {
+                lat_deg,
+                lon_deg,
+                alt_m,
+            }))
+        }
+        ScriptNedReference::Fields { lat, lon, alt } => Ok(NedReference::Fields {
+            lat: validate_field(snapshot, source, &lat)?,
+            lon: validate_field(snapshot, source, &lon)?,
+            alt: validate_field(snapshot, source, &alt)?,
+        }),
+    }
+}
+
 pub(super) fn app_position(
     snapshot: &StoreSnapshot,
     source: SourceId,
     position: VehiclePosition,
 ) -> Result<crate::scene3d::vehicle::PosMapping, String> {
-    use crate::scene3d::vehicle::{GeoRef, NedReference, PosMapping};
+    use crate::scene3d::vehicle::PosMapping;
 
     match position {
         VehiclePosition::Ned {
@@ -85,39 +119,28 @@ pub(super) fn app_position(
             reference,
         } => {
             let reference = reference
-                .map(|reference| -> Result<NedReference, String> {
-                    match reference {
-                        ScriptNedReference::Manual {
-                            lat_deg,
-                            lon_deg,
-                            alt_m,
-                        } => {
-                            if !lat_deg.is_finite()
-                                || !lon_deg.is_finite()
-                                || !alt_m.is_finite()
-                                || !(-90.0..=90.0).contains(&lat_deg)
-                                || !(-180.0..=180.0).contains(&lon_deg)
-                            {
-                                return Err("vehicle NED georeference is invalid".to_string());
-                            }
-                            Ok(NedReference::Manual(GeoRef {
-                                lat_deg,
-                                lon_deg,
-                                alt_m,
-                            }))
-                        }
-                        ScriptNedReference::Fields { lat, lon, alt } => Ok(NedReference::Fields {
-                            lat: validate_field(snapshot, source, &lat)?,
-                            lon: validate_field(snapshot, source, &lon)?,
-                            alt: validate_field(snapshot, source, &alt)?,
-                        }),
-                    }
-                })
+                .map(|reference| app_reference(snapshot, source, reference, "NED"))
                 .transpose()?;
             Ok(PosMapping::Ned {
                 north: validate_field(snapshot, source, &north)?,
                 east: validate_field(snapshot, source, &east)?,
                 down: validate_field(snapshot, source, &down)?,
+                reference,
+            })
+        }
+        VehiclePosition::Enu {
+            east,
+            north,
+            up,
+            reference,
+        } => {
+            let reference = reference
+                .map(|reference| app_reference(snapshot, source, reference, "ENU"))
+                .transpose()?;
+            Ok(PosMapping::Enu {
+                east: validate_field(snapshot, source, &east)?,
+                north: validate_field(snapshot, source, &north)?,
+                up: validate_field(snapshot, source, &up)?,
                 reference,
             })
         }

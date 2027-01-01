@@ -482,6 +482,7 @@ fn position_section(
         form_row(ui, "Frame", |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut draft.pos_mode, PosMode::Ned, "Local (NED)");
+                ui.selectable_value(&mut draft.pos_mode, PosMode::Enu, "Local (ENU)");
                 ui.selectable_value(&mut draft.pos_mode, PosMode::Gps, "Global (GPS)");
             });
         });
@@ -490,6 +491,7 @@ fn position_section(
                 draft.north = None;
                 draft.east = None;
                 draft.down = None;
+                draft.up = None;
                 draft.lat = None;
                 draft.lon = None;
                 draft.alt = None;
@@ -504,16 +506,28 @@ fn position_section(
         };
         let cols = topic_fields(snapshot, topic);
         match draft.pos_mode {
-            PosMode::Ned => {
-                form_row(ui, "North (X)", |ui| {
-                    field_combo(ui, "veh-n", &mut draft.north, &cols);
-                });
-                form_row(ui, "East (Y)", |ui| {
-                    field_combo(ui, "veh-e", &mut draft.east, &cols);
-                });
-                form_row(ui, "Down (Z)", |ui| {
-                    field_combo(ui, "veh-d", &mut draft.down, &cols);
-                });
+            PosMode::Ned | PosMode::Enu => {
+                if draft.pos_mode == PosMode::Ned {
+                    form_row(ui, "North (X)", |ui| {
+                        field_combo(ui, "veh-n", &mut draft.north, &cols);
+                    });
+                    form_row(ui, "East (Y)", |ui| {
+                        field_combo(ui, "veh-e", &mut draft.east, &cols);
+                    });
+                    form_row(ui, "Down (Z)", |ui| {
+                        field_combo(ui, "veh-d", &mut draft.down, &cols);
+                    });
+                } else {
+                    form_row(ui, "East (X)", |ui| {
+                        field_combo(ui, "veh-e", &mut draft.east, &cols);
+                    });
+                    form_row(ui, "North (Y)", |ui| {
+                        field_combo(ui, "veh-n", &mut draft.north, &cols);
+                    });
+                    form_row(ui, "Up (Z)", |ui| {
+                        field_combo(ui, "veh-u", &mut draft.up, &cols);
+                    });
+                }
                 form_row(ui, "Reference origin", |ui| {
                     ui.checkbox(&mut draft.ned_has_ref, "");
                 });

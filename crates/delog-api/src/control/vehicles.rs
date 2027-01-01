@@ -82,6 +82,12 @@ pub enum VehiclePosition {
         down: ResolvedVehicleField,
         reference: Option<VehicleNedReference>,
     },
+    Enu {
+        east: ResolvedVehicleField,
+        north: ResolvedVehicleField,
+        up: ResolvedVehicleField,
+        reference: Option<VehicleNedReference>,
+    },
     Gps {
         lat: ResolvedVehicleField,
         lon: ResolvedVehicleField,
@@ -129,9 +135,26 @@ impl VehiclePosition {
         })
     }
 
+    pub fn enu(
+        east: ResolvedVehicleField,
+        north: ResolvedVehicleField,
+        up: ResolvedVehicleField,
+        reference: Option<VehicleNedReference>,
+    ) -> Result<Self> {
+        if let Some(reference) = &reference {
+            reference.validate()?;
+        }
+        Ok(Self::Enu {
+            east,
+            north,
+            up,
+            reference,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Ned { reference, .. } => {
+            Self::Ned { reference, .. } | Self::Enu { reference, .. } => {
                 if let Some(reference) = reference {
                     reference.validate()?;
                 }
@@ -409,6 +432,12 @@ pub enum ProfilePosition {
         down: ProfileFieldRef,
         reference: Option<ProfileNedReference>,
     },
+    Enu {
+        east: ProfileFieldRef,
+        north: ProfileFieldRef,
+        up: ProfileFieldRef,
+        reference: Option<ProfileNedReference>,
+    },
     Gps {
         lat: ProfileFieldRef,
         lon: ProfileFieldRef,
@@ -423,6 +452,7 @@ impl ProfilePosition {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Ned { .. } => "ned",
+            Self::Enu { .. } => "enu",
             Self::Gps { .. } => "gps",
         }
     }

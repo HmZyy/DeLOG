@@ -58,7 +58,7 @@ fn vehicle_geo_segments(
 ) -> Option<Vec<Vec<GeodeticSample>>> {
     let points: Vec<Option<GeodeticSample>> = match &config.pos {
         PosMapping::Gps { .. } => vehicle::geodetic_rows(snapshot, config)?,
-        PosMapping::Ned { .. } => {
+        PosMapping::Ned { .. } | PosMapping::Enu { .. } => {
             let (rlat, rlon, ralt) = vehicle::ned_reference_origin(snapshot, config)?;
             let traj = trajectory?;
             traj.points
@@ -350,6 +350,30 @@ mod tests {
         let out = build_kml(&snap, &[v], std::slice::from_ref(&traj));
         assert_eq!(out.exported, 1);
         assert_eq!(count(&out.xml, "<LineString>"), 2, "NaN splits the line");
+        assert!(out.xml.contains("47.500"), "{}", out.xml);
+    }
+
+    #[test]
+    fn build_kml_exports_an_enu_vehicle_with_a_reference() {
+        let (snap, f) = gps_snapshot(vec![0], vec![47.5], vec![8.25], vec![400.0]);
+        let mut v = gps_vehicle(f);
+        v.pos = PosMapping::Enu {
+            east: f[0],
+            north: f[1],
+            up: f[2],
+            reference: Some(NedReference::Manual(GeoRef {
+                lat_deg: 47.5,
+                lon_deg: 8.25,
+                alt_m: 400.0,
+            })),
+        };
+        let traj = VehicleTrajectory {
+            points: vec![[0.0, 50.0, -100.0], [0.0, 50.0, -100.0]],
+            times_us: vec![0, 1_000_000],
+            reference: None,
+        };
+        let out = build_kml(&snap, &[v], std::slice::from_ref(&traj));
+        assert_eq!(out.exported, 1);
         assert!(out.xml.contains("47.500"), "{}", out.xml);
     }
 }

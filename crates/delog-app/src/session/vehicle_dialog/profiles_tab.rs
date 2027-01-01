@@ -264,15 +264,22 @@ fn position_section(ui: &mut egui::Ui, draft: &mut ProfileDraft) {
         form_row(ui, "Frame", |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut draft.pos_mode, PosMode::Ned, "Local (NED)");
+                ui.selectable_value(&mut draft.pos_mode, PosMode::Enu, "Local (ENU)");
                 ui.selectable_value(&mut draft.pos_mode, PosMode::Gps, "Global (GPS)");
             });
         });
         profile_text_field(ui, "Topic", &mut draft.pos_topic, "topic name");
         match draft.pos_mode {
-            PosMode::Ned => {
-                profile_text_field(ui, "North (X)", &mut draft.north, "field name");
-                profile_text_field(ui, "East (Y)", &mut draft.east, "field name");
-                profile_text_field(ui, "Down (Z)", &mut draft.down, "field name");
+            PosMode::Ned | PosMode::Enu => {
+                if draft.pos_mode == PosMode::Ned {
+                    profile_text_field(ui, "North (X)", &mut draft.north, "field name");
+                    profile_text_field(ui, "East (Y)", &mut draft.east, "field name");
+                    profile_text_field(ui, "Down (Z)", &mut draft.down, "field name");
+                } else {
+                    profile_text_field(ui, "East (X)", &mut draft.east, "field name");
+                    profile_text_field(ui, "North (Y)", &mut draft.north, "field name");
+                    profile_text_field(ui, "Up (Z)", &mut draft.up, "field name");
+                }
                 form_row(ui, "Reference origin", |ui| {
                     ui.checkbox(&mut draft.ned_has_ref, "");
                 });
