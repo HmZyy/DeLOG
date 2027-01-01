@@ -1811,3 +1811,126 @@ fn closing_the_last_plot_keeps_an_open_image() {
     workspace.close_plot(image);
     assert_eq!(workspace.plot_panes().count(), 1);
 }
+
+fn image_topics(workspace: &Workspace) -> Vec<TopicId> {
+    let mut topics: Vec<_> = workspace
+        .tree
+        .tiles
+        .tiles()
+        .filter_map(|tile| match tile {
+            egui_tiles::Tile::Pane(Pane::Image(pane)) => pane.topic,
+            _ => None,
+        })
+        .collect();
+    topics.sort();
+    topics
+}
+
+fn children(workspace: &Workspace, tile: egui_tiles::TileId) -> Vec<egui_tiles::TileId> {
+    match workspace.tree.tiles.get(tile) {
+        Some(egui_tiles::Tile::Container(container)) => container.children().copied().collect(),
+        _ => panic!("expected a split"),
+    }
+}
+
+#[test]
+fn showing_an_image_twice_focuses_the_pane_already_open() {
+    let (left, right) = (TopicId(1), TopicId(2));
+    let mut workspace = Workspace::new();
+    workspace.show_image(left, "left");
+    let first = workspace.focused;
+    workspace.show_image(right, "right");
+    assert_eq!(image_topics(&workspace), [left, right]);
+    workspace.show_image(left, "left");
+    assert_eq!(image_topics(&workspace), [left, right]);
+    assert_eq!(workspace.focused, first);
+}
+
+#[test]
+fn an_image_dropped_on_a_plot_splits_it_and_on_an_image_replaces_it() {
+    let (left, right) = (TopicId(1), TopicId(2));
+    let mut workspace = Workspace::new();
+    let plot = plot_tile_ids(&workspace)[0];
+    let drop = |tile, edge, topic| TopicDrop { tile, edge, topic };
+
+    workspace.drop_image(drop(plot, None, left), "left");
+    let image = workspace.focused.unwrap();
+    let root = workspace.tree.root().unwrap();
+    assert_eq!(children(&workspace, root), [plot, image]);
+
+    workspace.drop_image(drop(image, None, right), "right");
+    assert_eq!(image_topics(&workspace), [right]);
+    assert_eq!(workspace.focused, Some(image));
+
+    workspace.drop_image(drop(plot, Some(DropEdge::Left), left), "left");
+    let edge = workspace.focused.unwrap();
+    assert_eq!(children(&workspace, root), [edge, plot, image]);
+}
+
+#[test]
+fn a_field_dropped_with_no_plot_open_gets_a_new_plot() {
+    let mut workspace = Workspace::new();
+    workspace.show_image(TopicId(1), "left");
+    workspace.close_plot(plot_tile_ids(&workspace)[0]);
+    assert_eq!(workspace.plot_panes().count(), 0);
+    assert!(workspace.add_trace_to_first_plot(FieldId(7)));
+    assert_eq!(workspace.plot_panes().count(), 1);
+    assert_eq!(image_topics(&workspace), [TopicId(1)]);
+}
+
+#[test]
+fn panes_take_image_topics_and_leave_fields_alone() {
+    use crate::plotting::browser::{FieldDrag, TopicDrag};
+
+    fn release(at: egui::Pos2, window: u64, fields: bool) -> (Option<TopicDrop>, bool) {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut dropped = None;
+        let mut field_dropped = false;
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                if pressed && fields {
+                    let fields = vec![FieldId(1)];
+                    egui::DragAndDrop::set_payload(ui.ctx(), FieldDrag { origin: 0, fields });
+                } else if pressed {
+                    let topic = TopicId(5);
+                    egui::DragAndDrop::set_payload(ui.ctx(), TopicDrag { origin: 0, topic });
+                }
+                let tile = egui_tiles::TileId::from_u64(9);
+                let ((), drop) = image_pane::topic_drop_zone(ui, window, tile, |ui| {
+                    let (_, drag) = ui.dnd_drop_zone::<FieldDrag, ()>(egui::Frame::new(), |ui| {
+                        ui.allocate_rect(ui.max_rect(), egui::Sense::hover());
+                    });
+                    field_dropped |= drag.is_some();
+                });
+                dropped = dropped.or(drop);
+            });
+        }
+        (dropped, field_dropped)
+    }
+
+    let middle = egui::pos2(400.0, 300.0);
+    let drop = |edge| TopicDrop {
+        tile: egui_tiles::TileId::from_u64(9),
+        edge,
+        topic: TopicId(5),
+    };
+    assert_eq!(release(middle, 0, false).0, Some(drop(None)));
+    let left = egui::pos2(12.0, 300.0);
+    assert_eq!(release(left, 0, false).0, Some(drop(Some(DropEdge::Left))));
+    assert_eq!(release(middle, 3, false).0, None);
+    assert_eq!(release(middle, 0, true), (None, true));
+}
