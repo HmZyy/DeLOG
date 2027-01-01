@@ -256,7 +256,10 @@ impl<'a> Decoder<'a> {
         self.finish();
         if self.emitted_topics.is_empty()
             && !self.plans.is_empty()
-            && self.plans.values().all(|p| matches!(p, ChannelPlan::Skipped))
+            && self
+                .plans
+                .values()
+                .all(|p| matches!(p, ChannelPlan::Skipped))
         {
             self.diag(Diag::warning(
                 "mcap-no-topics",
@@ -404,9 +407,8 @@ impl<'a> Decoder<'a> {
             let name = self.unique_name(&sanitize_topic(topic));
             let field = FieldSchema::new("event", DataType::Int64, None::<String>, 1.0)
                 .expect("event field schema is valid");
-            let topic_schema = Arc::new(
-                TopicSchema::new(name, [field]).expect("event topic schema is valid"),
-            );
+            let topic_schema =
+                Arc::new(TopicSchema::new(name, [field]).expect("event topic schema is valid"));
             return ChannelPlan::Event(Box::new(EventTopic {
                 schema: topic_schema,
                 ts: Int64Builder::new(),
@@ -560,9 +562,7 @@ impl<'a> Decoder<'a> {
                 Some(ChannelPlan::Numeric(topic)) if topic.rows > 0 => {
                     Some(topic.take_batch(source))
                 }
-                Some(ChannelPlan::Event(topic)) if topic.rows > 0 => {
-                    Some(topic.take_batch(source))
-                }
+                Some(ChannelPlan::Event(topic)) if topic.rows > 0 => Some(topic.take_batch(source)),
                 _ => None,
             };
             if let Some(batch) = batch {
@@ -867,13 +867,7 @@ mod tests {
                 ns(1_000),
                 r#"{"timestamp":42,"speed":{"value":12.5,"unit":"m/s","exponent":-1},"pts":[{"x":1.0},{"x":2.0}]}"#,
             );
-            write_message(
-                writer,
-                channel,
-                1,
-                ns(2_000),
-                r#"{"speed":{"value":3.0}}"#,
-            );
+            write_message(writer, channel, 1, ns(2_000), r#"{"speed":{"value":3.0}}"#);
         });
 
         let (summary, sink) = parse(bytes);
@@ -968,10 +962,8 @@ mod tests {
         assert_eq!(summary.topic_count, 0);
         assert_eq!(summary.row_count, 0);
         assert!(
-            sink.diags
-                .iter()
-                .any(|d| d.code == "mcap-no-topics"
-                    && matches!(d.severity, delog_core::diagnostics::Severity::Warning)),
+            sink.diags.iter().any(|d| d.code == "mcap-no-topics"
+                && matches!(d.severity, delog_core::diagnostics::Severity::Warning)),
             "expected mcap-no-topics warning, got: {:?}",
             sink.diags
         );
