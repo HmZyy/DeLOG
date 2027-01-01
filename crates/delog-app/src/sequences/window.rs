@@ -1,7 +1,7 @@
 use super::doc::{SequenceDoc, StepKind};
 use super::runner::{RunStatus, SequenceRunner};
 use super::store::SequenceStore;
-use crate::ui::{components, icons};
+use crate::ui::{components, dialog, icons};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STEP_STATUS_WIDTH: f32 = 72.0;
@@ -194,18 +194,18 @@ impl SequenceManager {
             .values()
             .any(|run| run.doc.name == name && run.status == RunStatus::Running);
         let mut decision = None;
-        let response = egui::Modal::new(egui::Id::new("sequence-delete-confirm")).show(ctx, |ui| {
-            ui.heading("Delete sequence?");
-            ui.label(format!("Delete “{name}” from the library?"));
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!running, egui::Button::new("Delete"))
+        let response = dialog::modal(ctx, "sequence-delete-confirm").show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::NARROW);
+            dialog::header(ui, "Delete sequence?", "");
+            dialog::text(ui, format!("Delete “{name}” from the library?"));
+            dialog::actions(ui, |ui| {
+                if dialog::danger(ui, !running, "Delete")
                     .on_disabled_hover_text("Cancel the running sequence before deleting it")
                     .clicked()
                 {
                     decision = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if dialog::secondary(ui, "Cancel").clicked() {
                     decision = Some(false);
                 }
             });

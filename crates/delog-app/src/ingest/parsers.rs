@@ -1,3 +1,4 @@
+use crate::ui::dialog::Confirm;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -548,28 +549,13 @@ impl ParsersPanel {
         let Some(name) = self.pending_delete.clone() else {
             return;
         };
-        let mut window_open = true;
-        let mut decision = None;
-        egui::Window::new("Delete parser?")
-            .open(&mut window_open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(ctx.content_rect().center())
-            .pivot(egui::Align2::CENTER_CENTER)
-            .show(ctx, |ui| {
-                ui.label(format!("Delete {name}? This cannot be undone."));
-                ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
-        if !window_open {
-            decision = decision.or(Some(false));
+        let decision = Confirm {
+            title: "Delete parser?",
+            message: &format!("Delete {name}? This cannot be undone."),
+            confirm: "Delete",
+            cancel: "Cancel",
         }
+        .show(ctx);
         if let Some(confirmed) = decision {
             self.confirm_delete(confirmed);
         }
@@ -579,19 +565,8 @@ impl ParsersPanel {
         let Some(message) = self.error_popup.clone() else {
             return;
         };
-        let mut open = true;
-        egui::Window::new("Parser error")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(ctx.content_rect().center())
-            .pivot(egui::Align2::CENTER_CENTER)
-            .show(ctx, |ui| {
-                ui.label(message);
-                if ui.button("OK").clicked() {
-                    self.error_popup = None;
-                }
-            });
+        let open = crate::ui::message_popup::MessagePopup::error("Parser error", message)
+            .show(ctx, egui::Id::new("parser-error"));
         if !open {
             self.error_popup = None;
         }

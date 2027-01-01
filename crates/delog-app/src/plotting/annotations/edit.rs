@@ -1,3 +1,5 @@
+use crate::ui::dialog;
+
 use super::{AnnotationLayer, DataPos, Geometry, Kind};
 
 pub fn close_editor(layer: &mut AnnotationLayer) {
@@ -10,12 +12,6 @@ pub fn close_editor(layer: &mut AnnotationLayer) {
     if empty_text {
         layer.remove(id);
     }
-}
-
-fn menu_icon(ui: &egui::Ui, source: egui::ImageSource<'static>) -> egui::Image<'static> {
-    egui::Image::new(source)
-        .fit_to_exact_size(egui::Vec2::splat(ui.spacing().icon_width))
-        .tint(ui.visuals().text_color())
 }
 
 const SECONDS_ROW: &str = "t";
@@ -95,66 +91,61 @@ pub fn editor(ctx: &egui::Context, id: egui::Id, layer: &mut AnnotationLayer, or
     let mut draft = current.clone();
     let mut delete = false;
     let mut close = false;
-    let modal = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width(300.0);
-        ui.label(format!("{} annotation", draft.geom.kind().label()));
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.label)
-                .desired_width(f32::INFINITY)
-                .hint_text("label"),
-        );
-        ui.horizontal(|ui| {
-            ui.label("Color");
-            let mut color = draft.style.color32();
-            if egui::color_picker::color_edit_button_srgba(
-                ui,
-                &mut color,
-                egui::color_picker::Alpha::Opaque,
-            )
-            .changed()
-            {
-                draft.style.color = crate::plotting::legend::color32_to_srgb(color);
-            }
-        });
-        let kind = draft.geom.kind();
-        if kind != Kind::Text {
-            ui.add(egui::Slider::new(&mut draft.style.stroke_px, 0.5..=6.0).text("Stroke"));
-        }
-        if matches!(kind, Kind::Rect | Kind::Ellipse) {
-            ui.add(egui::Slider::new(&mut draft.style.fill_opacity, 0.0..=1.0).text("Fill"));
-        }
-        ui.add(egui::Slider::new(&mut draft.style.font_px, 8.0..=24.0).text("Font"));
-        if kind == Kind::Segment {
-            ui.checkbox(&mut draft.style.arrow, "Arrowhead");
-        }
-        let rows = anchor_seconds(&draft.geom, origin_us);
-        for (index, (name, value)) in rows.into_iter().enumerate() {
-            let mut edited = value;
-            ui.horizontal(|ui| {
-                ui.label(name);
-                if ui
-                    .add(egui::DragValue::new(&mut edited).speed(0.01))
-                    .changed()
+    let modal = egui::Modal::new(id)
+        .frame(dialog::frame(ctx))
+        .show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::NARROW);
+            let title = format!("{} annotation", draft.geom.kind().label());
+            dialog::header(ui, &title, "");
+            dialog::field(ui, "Label", |ui| dialog::text_field(ui, &mut draft.label));
+            dialog::field(ui, "Color", |ui| {
+                let mut color = draft.style.color32();
+                if egui::color_picker::color_edit_button_srgba(
+                    ui,
+                    &mut color,
+                    egui::color_picker::Alpha::Opaque,
+                )
+                .changed()
                 {
-                    set_anchor_seconds(&mut draft.geom, index, edited, origin_us);
+                    draft.style.color = crate::plotting::legend::color32_to_srgb(color);
                 }
             });
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Close").clicked() {
-                close = true;
+            let kind = draft.geom.kind();
+            if kind != Kind::Text {
+                dialog::field(ui, "Stroke", |ui| {
+                    ui.add(egui::Slider::new(&mut draft.style.stroke_px, 0.5..=6.0))
+                });
             }
-            if ui
-                .add(egui::Button::image_and_text(
-                    menu_icon(ui, crate::ui::icons::trash()),
-                    "Delete",
-                ))
-                .clicked()
-            {
-                delete = true;
+            if matches!(kind, Kind::Rect | Kind::Ellipse) {
+                dialog::field(ui, "Fill", |ui| {
+                    ui.add(egui::Slider::new(&mut draft.style.fill_opacity, 0.0..=1.0))
+                });
             }
+            dialog::field(ui, "Font", |ui| {
+                ui.add(egui::Slider::new(&mut draft.style.font_px, 8.0..=24.0))
+            });
+            if kind == Kind::Segment {
+                dialog::field(ui, "Arrowhead", |ui| {
+                    ui.checkbox(&mut draft.style.arrow, "Show at the end")
+                });
+            }
+            let rows = anchor_seconds(&draft.geom, origin_us);
+            for (index, (name, value)) in rows.into_iter().enumerate() {
+                let mut edited = value;
+                dialog::field(ui, name, |ui| {
+                    if ui
+                        .add(egui::DragValue::new(&mut edited).speed(0.01))
+                        .changed()
+                    {
+                        set_anchor_seconds(&mut draft.geom, index, edited, origin_us);
+                    }
+                });
+            }
+            dialog::actions(ui, |ui| {
+                close = dialog::secondary(ui, "Close").clicked();
+                delete = dialog::danger_quiet(ui, "Delete").clicked();
+            });
         });
-    });
     if draft != current
         && let Some(annot) = layer.get_mut(editing)
     {

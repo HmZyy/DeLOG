@@ -3,6 +3,7 @@
 //! The tree model is built purely from a [`StoreSnapshot`] so it is testable
 //! without a GUI; [`ui`] renders it.
 
+use crate::ui::dialog;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, LargeStringArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -886,20 +887,27 @@ fn offset_dialog_window(
     let mut open = true;
     egui::Window::new(format!("Time offset - {label}"))
         .id(salt.with(("source_offset", source_id.0)))
-        .open(&mut open)
+        .title_bar(false)
+        .frame(dialog::frame(ui.ctx()))
         .collapsible(false)
         .default_pos(ui.ctx().content_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Offset");
+            dialog::fixed_width(ui, dialog::NARROW);
+            dialog::header(ui, "Time offset", label);
+            dialog::field(ui, "Offset", |ui| {
                 ui.add(egui::DragValue::new(&mut draft_us).speed(100).suffix(" µs"));
+                dialog::hint(ui, format!("= {:.6} s", draft_us as f64 * 1e-6));
             });
-            ui.weak(format!("= {:.6} s", draft_us as f64 * 1e-6));
-            if ui.button("Apply").clicked() {
-                change = Some((source_id, draft_us));
-            }
+            dialog::actions(ui, |ui| {
+                if dialog::primary(ui, true, "Apply").clicked() {
+                    change = Some((source_id, draft_us));
+                }
+                if dialog::secondary(ui, "Cancel").clicked() {
+                    open = false;
+                }
+            });
         });
 
     if change.is_some() || !open {

@@ -70,8 +70,15 @@ mavlink = { version = "0.18.0", default-features = false, features = [
 ] }
 serialport = "4.9.0"
 
+# protobuf channels: runtime descriptors, .proto compilation, wire primitives
+prost = "0.14.4"
+prost-reflect = "0.16.5"
+protox = "0.10.0"
+
 # MCAP container: chunk decompression, schema/channel records, JSON payloads
 mcap = "0.25.0"
+zstd = "0.13.3"
+lz4 = "1.28.1"
 
 # app packaging (build scripts): decode/resize the logo into the runtime window
 # icon and, on Windows, a multi-size .ico embedded as a PE resource.

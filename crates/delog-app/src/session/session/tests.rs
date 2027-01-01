@@ -867,6 +867,7 @@ fn setup_failure_removes_the_provisional_source() {
         &session.sender,
         CancelToken::new(),
         None,
+        &SchemaPrompter::new(egui::Context::default()).0,
     );
     session.wait_until(|s| {
         let snapshot = s.snapshot();
@@ -891,4 +892,57 @@ fn setup_failure_removes_the_provisional_source() {
     }));
 
     let _ = std::fs::remove_file(&path);
+}
+
+fn open_without_schema(answer_with: Option<&str>) -> Session {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../delog-parsers/tests/fixtures/mcap/missing_schema.mcap");
+    let (prompter, requests) = SchemaPrompter::new(egui::Context::default());
+    let mut session = Session::new(egui::Context::default());
+    session.schema_prompter = Arc::new(prompter);
+    let dir = tempfile::tempdir().unwrap();
+    let schemas = answer_with.map(|text| {
+        let path = dir.path().join("batch.proto");
+        std::fs::write(&path, text).unwrap();
+        delog_parsers::mcap::ImportedSchemas::load(&[path], &[]).unwrap()
+    });
+    session.open_path(fixture, None);
+    requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the parser asks for a schema")
+        .answer(schemas);
+    session.join_workers();
+    session.wait_until(|session| session.overall_progress().is_none());
+    session
+}
+
+fn topic_names(session: &Session) -> Vec<String> {
+    let snapshot = session.snapshot();
+    let mut names: Vec<String> = snapshot
+        .topics
+        .iter()
+        .map(|t| t.entry.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_chosen_schema_loads_the_channel_that_had_none() {
+    let session = open_without_schema(Some(
+        "syntax = \"proto3\"; package test.v1; message S { uint64 sequence = 2; } message Batch { repeated S samples = 2; }",
+    ));
+    assert_eq!(topic_names(&session), ["good", "imu", "imu.samples"]);
+}
+
+#[test]
+fn skipping_the_schema_prompt_still_loads_the_other_channels() {
+    let session = open_without_schema(None);
+    assert_eq!(topic_names(&session), ["good"]);
+    assert!(
+        session
+            .diagnostic_records()
+            .iter()
+            .any(|r| r.diag.code == "mcap-protobuf-schema" && r.diag.message.contains("`/imu`"))
+    );
 }

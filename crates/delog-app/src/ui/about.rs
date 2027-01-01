@@ -1,29 +1,31 @@
+use super::dialog;
+
 pub const NAME: &str = "DeLOG";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 pub fn show(ctx: &egui::Context) -> bool {
-    let mut open = true;
     let mut dismissed = false;
     egui::Window::new("About DeLOG")
         .id(egui::Id::new("about-dialog"))
-        .open(&mut open)
+        .title_bar(false)
+        .frame(dialog::frame(ctx))
         .collapsible(false)
         .resizable(false)
         .default_pos(ctx.content_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
         .show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::NARROW);
+            dialog::header(ui, "About DeLOG", "");
             ui.horizontal(|ui| {
                 ui.strong(format!("{NAME} v{VERSION}"));
                 ui.label("-");
                 ui.hyperlink_to("GitHub", REPOSITORY_URL);
             });
-            ui.add_space(ui.spacing().item_spacing.y);
-            ui.label(DESCRIPTION);
-            ui.separator();
-            ui.vertical_centered(|ui| {
-                if ui.button("Close").clicked() {
+            dialog::text(ui, DESCRIPTION);
+            dialog::actions(ui, |ui| {
+                if dialog::secondary(ui, "Close").clicked() {
                     dismissed = true;
                 }
             });
@@ -31,7 +33,7 @@ pub fn show(ctx: &egui::Context) -> bool {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         dismissed = true;
     }
-    open && !dismissed
+    !dismissed
 }
 
 #[cfg(test)]
