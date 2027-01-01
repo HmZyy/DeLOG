@@ -1934,3 +1934,80 @@ fn panes_take_image_topics_and_leave_fields_alone() {
     assert_eq!(release(middle, 3, false).0, None);
     assert_eq!(release(middle, 0, true), (None, true));
 }
+
+fn only_image(workspace: &Workspace) -> (Option<TopicId>, Option<String>) {
+    let pane = workspace.tree.tiles.tiles().find_map(|tile| match tile {
+        egui_tiles::Tile::Pane(Pane::Image(pane)) => Some(pane),
+        _ => None,
+    });
+    let pane = pane.expect("the image pane should still be there");
+    (pane.topic, pane.message())
+}
+
+#[test]
+fn a_waiting_image_connects_when_a_matching_recording_opens() {
+    use delog_core::identity::IdentityRegistry;
+    use image_pane::tests::{add_recording, snapshot_of};
+    let mut identity = IdentityRegistry::new();
+    let mut workspace = Workspace::new();
+    workspace.open_image(TopicId(50), "cam.image", None);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    let waiting = (None, Some("Waiting for cam.image".to_owned()));
+    assert_eq!(only_image(&workspace), waiting);
+
+    add_recording(&mut identity, "plain", false);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace), waiting, "not an image topic");
+
+    let (_, topic) = add_recording(&mut identity, "flight", true);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(topic));
+}
+
+#[test]
+fn closing_a_recording_leaves_its_image_waiting_until_one_is_opened_again() {
+    use delog_core::identity::IdentityRegistry;
+    use image_pane::tests::{add_recording, snapshot_of};
+    let mut identity = IdentityRegistry::new();
+    let (other, _) = add_recording(&mut identity, "other", true);
+    let (source, topic) = add_recording(&mut identity, "flight", true);
+    let mut workspace = Workspace::new();
+    workspace.open_image(topic, "cam.image", None);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(topic));
+
+    identity.remove_source(source);
+    for _ in 0..2 {
+        workspace.reconnect_images(&snapshot_of(&identity));
+        assert_eq!(
+            only_image(&workspace),
+            (None, Some("Waiting for cam.image".to_owned())),
+            "it must not jump to the other open recording"
+        );
+    }
+
+    let (_, reopened) = add_recording(&mut identity, "flight", true);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(reopened));
+    identity.remove_source(other);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(reopened));
+}
+
+#[test]
+fn closing_the_old_copy_of_a_recording_connects_to_the_one_already_reopened() {
+    use delog_core::identity::IdentityRegistry;
+    use image_pane::tests::{add_recording, snapshot_of};
+    let mut identity = IdentityRegistry::new();
+    add_recording(&mut identity, "other.mcap", true);
+    let (old, topic) = add_recording(&mut identity, "flight.mcap", true);
+    let mut workspace = Workspace::new();
+    workspace.open_image(topic, "cam.image", None);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    let (_, reopened) = add_recording(&mut identity, "flight.mcap", true);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(topic));
+    identity.remove_source(old);
+    workspace.reconnect_images(&snapshot_of(&identity));
+    assert_eq!(only_image(&workspace).0, Some(reopened));
+}

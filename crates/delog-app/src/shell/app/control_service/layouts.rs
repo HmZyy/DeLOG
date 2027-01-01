@@ -5,6 +5,7 @@ use delog_api::control::{
 };
 
 use super::{AppControl, trace_counts, unpin_removed_traces};
+use crate::config::layout::doc::FieldRef;
 use crate::config::layout::doc::{
     LayoutDoc, decode_doc, delete_named, doc_json, duplicate_named, export_doc, import_doc,
     load_named_doc, rename_named, save_named, try_list_layouts,
@@ -151,7 +152,7 @@ fn bridge_report(layout: &LayoutApply) -> LoadReport {
             candidates.sort();
             candidates.dedup();
             LayoutFieldIssue {
-                field: format!("{}.{}", issue.field.topic, issue.field.field),
+                field: issue.field.label(),
                 candidates,
             }
         })
@@ -161,7 +162,7 @@ fn bridge_report(layout: &LayoutApply) -> LoadReport {
         .report
         .unresolved
         .iter()
-        .map(|field| format!("{}.{}", field.topic, field.field))
+        .map(FieldRef::label)
         .collect::<Vec<_>>();
     unresolved.sort();
     unresolved.dedup();

@@ -749,3 +749,127 @@ fn plot_trace_counts(workspace: &Workspace) -> (usize, usize) {
         })
         .fold((0, 0), |(traces, ghosts), (t, g)| (traces + t, ghosts + g))
 }
+
+mod images {
+    use super::*;
+    use crate::shell::workspace::image_pane::tests::{add_recording, snapshot_of};
+    use delog_core::identity::TopicId;
+
+    fn image_panes(workspace: &Workspace) -> Vec<(Option<TopicId>, String)> {
+        let tiles = workspace.tree.tiles.tiles();
+        tiles
+            .filter_map(|tile| match tile {
+                egui_tiles::Tile::Pane(Pane::Image(pane)) => {
+                    Some((pane.topic, pane.topic_name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn saved(window: bool) -> LayoutDoc {
+        let image = r#"{"split": {"split": "horizontal", "children": [
+            {"plot": {"traces": []}}, {"image": {"topic": "cam.image"}}]}}"#;
+        let plot = r#"{"plot": {"traces": []}}"#;
+        let (main, windows) = if window {
+            let size = "[1280.0, 800.0]";
+            (
+                plot,
+                format!(r#"[{{"title": "w", "size": {size}, "root": {image}}}]"#),
+            )
+        } else {
+            (image, "[]".to_owned())
+        };
+        let json = format!(
+            r#"{{"delog_layout": {LAYOUT_VERSION}, "name": "cams",
+                "playback": {{"speed": 1.0, "follow_live": false}},
+                "workspace": {{"root": {main}}}, "windows": {windows}, "vehicles": []}}"#
+        );
+        crate::config::layout::doc::decode_doc(&json).expect("the layout should parse")
+    }
+
+    fn applied(doc: LayoutDoc, snapshot: &StoreSnapshot) -> LayoutApply {
+        match load_doc(doc, snapshot).unwrap() {
+            LoadOutcome::Applied(applied) => applied,
+            LoadOutcome::NeedsMapping(_) => panic!("nothing is ambiguous here"),
+        }
+    }
+
+    #[test]
+    fn an_image_pane_survives_saving_and_loading() {
+        let mut identity = IdentityRegistry::new();
+        let (_, topic) = add_recording(&mut identity, "flight", true);
+        let snapshot = snapshot_of(&identity);
+        let mut workspace = Workspace::new();
+        workspace.open_image(topic, "cam.image", None);
+        let doc = current_doc(CurrentLayout {
+            name: "cams".into(),
+            workspace: &workspace,
+            windows: &[],
+            snapshot: &snapshot,
+            speed: 1.0,
+            follow_live: false,
+            vehicles: &[],
+        });
+        let json = crate::config::layout::doc::doc_json(&doc).unwrap();
+        let doc = crate::config::layout::doc::decode_doc(&json).unwrap();
+        assert_eq!(doc.delog_layout, 2);
+        let layout = applied(doc, &snapshot);
+        let expected = [(Some(topic), "cam.image".to_owned())];
+        assert_eq!(image_panes(&layout.workspace), expected);
+        assert_eq!(layout.workspace.plot_panes().count(), 1);
+    }
+
+    #[test]
+    fn an_image_pane_without_its_recording_waits_and_is_reported() {
+        let mut identity = IdentityRegistry::new();
+        add_recording(&mut identity, "plain", false);
+        let layout = applied(saved(false), &snapshot_of(&identity));
+        assert_eq!(
+            image_panes(&layout.workspace),
+            [(None, "cam.image".to_owned())]
+        );
+        assert_eq!(layout.report.unresolved[0].label(), "cam.image");
+        assert!(
+            layout.diagnostics[0]
+                .message
+                .starts_with("cam.image not found")
+        );
+    }
+
+    #[test]
+    fn an_image_pane_in_another_window_becomes_an_empty_plot() {
+        let mut identity = IdentityRegistry::new();
+        add_recording(&mut identity, "a", true);
+        add_recording(&mut identity, "b", true);
+        let layout = applied(saved(true), &snapshot_of(&identity));
+        let workspace = &layout.windows[0].workspace;
+        assert_eq!(image_panes(workspace), []);
+        assert_eq!(workspace.plot_panes().count(), 2);
+    }
+
+    #[test]
+    fn an_image_topic_in_two_recordings_asks_which_one_to_use() {
+        let mut identity = IdentityRegistry::new();
+        add_recording(&mut identity, "a", true);
+        add_recording(&mut identity, "plain", false);
+        let (_, topic) = add_recording(&mut identity, "b", true);
+        let snapshot = snapshot_of(&identity);
+        let load = || match load_doc(saved(false), &snapshot).unwrap() {
+            LoadOutcome::NeedsMapping(pending) => pending,
+            LoadOutcome::Applied(_) => panic!("two recordings have this image topic"),
+        };
+        let mut pending = load();
+        let ambiguity = &mut pending.ambiguities_mut()[0];
+        assert_eq!(ambiguity.field.label(), "cam.image");
+        let labels: Vec<_> = ambiguity.candidates.iter().map(|c| &c.label).collect();
+        assert_eq!(labels, ["a", "b"]);
+        ambiguity.selected = 1;
+        let layout = pending.apply(&snapshot);
+        assert_eq!(image_panes(&layout.workspace)[0].0, Some(topic));
+
+        let skipped = load().apply_skipping(&snapshot);
+        assert_eq!(image_panes(&skipped.workspace)[0].0, None);
+        assert_eq!(skipped.report.ambiguous[0].field.label(), "cam.image");
+    }
+}

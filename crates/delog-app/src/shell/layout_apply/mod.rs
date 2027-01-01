@@ -9,6 +9,7 @@ use crate::scene3d::camera::OrbitCamera;
 use crate::scene3d::trail::TrailMode;
 use crate::scene3d::vehicle::VehicleConfig;
 use crate::shell::windows::{ExtendedWindow, MIN_WINDOW_SIZE, WindowId};
+use crate::shell::workspace::image_pane::ImagePane;
 use crate::shell::workspace::{Pane, Scene3dPane, Workspace};
 
 use crate::config::layout::doc::{
@@ -190,7 +191,9 @@ fn node_to_layout(
                 .map(annotation_to_layout)
                 .collect(),
         }),
-        egui_tiles::Tile::Pane(Pane::Image(_)) => None,
+        egui_tiles::Tile::Pane(Pane::Image(image)) => Some(LayoutNode::Image {
+            topic: image.topic_name.clone(),
+        }),
         egui_tiles::Tile::Pane(Pane::Scene3D(scene)) => Some(LayoutNode::Scene3d(SceneLayout {
             camera: CameraLayout {
                 yaw: scene.camera.yaw,
@@ -306,11 +309,14 @@ fn window_ids(layouts: &[WindowLayout]) -> Vec<WindowId> {
 }
 
 fn apply_doc(
-    doc: LayoutDoc,
+    mut doc: LayoutDoc,
     snapshot: &StoreSnapshot,
     choices: &HashMap<FieldRef, SourceId>,
     collect_ambiguities: bool,
 ) -> Result<LayoutApply, Vec<AmbiguousField>> {
+    for window in &mut doc.windows {
+        window.root = plots_only(&window.root);
+    }
     let mut resolver = Resolver {
         snapshot,
         choices,
@@ -340,7 +346,7 @@ fn apply_doc(
             ];
             window.workspace = workspace_from_layout(
                 &WorkspaceLayout {
-                    root: plots_only(&layout.root),
+                    root: layout.root.clone(),
                 },
                 &mut resolver,
                 id,
@@ -374,7 +380,7 @@ fn apply_doc(
 
 fn plots_only(node: &LayoutNode) -> LayoutNode {
     match node {
-        LayoutNode::Scene3d(_) => LayoutNode::Plot {
+        LayoutNode::Scene3d(_) | LayoutNode::Image { .. } => LayoutNode::Plot {
             traces: Vec::new(),
             show_legend: true,
             show_tooltip: true,
@@ -431,6 +437,10 @@ fn insert_node(
                 restore_annotation(&mut pane, annotation, resolver);
             }
             Some(tiles.insert_pane(Pane::Plot(pane)))
+        }
+        LayoutNode::Image { topic } => {
+            let pane = ImagePane::new(resolver.resolve_image(topic), topic);
+            Some(tiles.insert_pane(Pane::Image(pane)))
         }
         LayoutNode::Scene3d(scene) => Some(tiles.insert_pane(Pane::Scene3D(Scene3dPane {
             camera: OrbitCamera {

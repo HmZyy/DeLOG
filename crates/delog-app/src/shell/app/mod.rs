@@ -2974,9 +2974,7 @@ impl DelogApp {
                         .show(ui, |ui| {
                             for ambiguity in pending.ambiguities_mut() {
                                 ui.add_space(4.0);
-                                let field =
-                                    format!("{}.{}", ambiguity.field.topic, ambiguity.field.field);
-                                dialog::hint(ui, field);
+                                dialog::hint(ui, ambiguity.field.label());
                                 let selected = ambiguity
                                     .candidates
                                     .get(ambiguity.selected)
@@ -3224,6 +3222,7 @@ impl eframe::App for DelogApp {
             for workspace in self.each_workspace_mut() {
                 pruned.extend(workspace.prune_removed_fields(&snapshot));
                 resolved += workspace.resolve_ghosts(&snapshot);
+                workspace.reconnect_images(&snapshot);
             }
             for field in pruned {
                 self.caches.unpin(field);
