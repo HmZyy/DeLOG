@@ -15,6 +15,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 delog-core = { path = "../crates/delog-core" }
 delog-parsers = { path = "../crates/delog-parsers" }
+mcap = "0.25.0"
+protox = "0.10.0"
 
 [[bin]]
 name = "bin_record"
@@ -33,6 +35,20 @@ bench = false
 [[bin]]
 name = "mavlink_framing"
 path = "fuzz_targets/mavlink_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcap_stream"
+path = "fuzz_targets/mcap_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcap_protobuf"
+path = "fuzz_targets/mcap_protobuf.rs"
 test = false
 doc = false
 bench = false
