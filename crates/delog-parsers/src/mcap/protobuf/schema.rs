@@ -1,7 +1,6 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use delog_core::parse_ctl::ParseCtl;
+use crate::mcap::schema_request::SchemaLoadError;
 use prost::Message;
 use prost_reflect::prost_types::FileDescriptorSet;
 use prost_reflect::{DescriptorPool, MessageDescriptor};
@@ -40,7 +39,7 @@ pub enum DescriptorSetError {
     Inconsistent,
 }
 
-fn decode_pool(data: &[u8]) -> Result<DescriptorPool, DescriptorSetError> {
+pub fn decode_pool(data: &[u8]) -> Result<DescriptorPool, DescriptorSetError> {
     let set = FileDescriptorSet::decode(data)?;
     if let Some(file) = set
         .file
@@ -57,105 +56,10 @@ fn decode_pool(data: &[u8]) -> Result<DescriptorPool, DescriptorSetError> {
         .map_err(DescriptorSetError::from)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaChannel {
-    pub id: u16,
-    pub topic: String,
-    pub schema_name: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SchemaRequest {
-    pub file: String,
-    pub channels: Vec<SchemaChannel>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SchemaAnswer {
-    pub schemas: ProtoSchemas,
-    pub types: BTreeMap<u16, String>,
-}
-
-pub trait SchemaProvider: Send + Sync {
-    fn request(&self, request: SchemaRequest, ctl: &ParseCtl) -> Option<SchemaAnswer>;
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum SchemaLoadError {
-    #[error("cannot read {path}: {source}")]
-    Read {
-        path: String,
-        source: std::io::Error,
-    },
-    #[error("cannot compile the .proto files: {0}")]
-    Compile(#[source] protox::Error),
-    #[error("{path} is not a usable descriptor set: {source}")]
-    DescriptorSet {
-        path: String,
-        source: DescriptorSetError,
-    },
-    #[error("the selected files define no message types")]
-    Empty,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProtoSchemas {
-    pool: DescriptorPool,
-    names: Vec<String>,
-}
-
-impl ProtoSchemas {
-    pub fn load(files: &[PathBuf], import_dirs: &[PathBuf]) -> Result<Self, SchemaLoadError> {
-        let (sources, sets): (Vec<&PathBuf>, Vec<&PathBuf>) =
-            files.iter().partition(|path| is_proto_source(path));
-        let mut pool = if sources.is_empty() {
-            DescriptorPool::new()
-        } else {
-            compile(&sources, import_dirs)?
-        };
-        for path in sets {
-            let data = std::fs::read(path).map_err(|source| SchemaLoadError::Read {
-                path: path.display().to_string(),
-                source,
-            })?;
-            decode_pool(&data)
-                .and_then(|set| {
-                    pool.add_file_descriptor_protos(set.file_descriptor_protos().cloned())
-                        .map_err(DescriptorSetError::from)
-                })
-                .map_err(|source| SchemaLoadError::DescriptorSet {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-        }
-        let mut names: Vec<String> = pool
-            .all_messages()
-            .filter(|message| !message.is_map_entry())
-            .map(|message| message.full_name().to_owned())
-            .collect();
-        names.sort();
-        if names.is_empty() {
-            return Err(SchemaLoadError::Empty);
-        }
-        Ok(Self { pool, names })
-    }
-
-    pub fn message_names(&self) -> &[String] {
-        &self.names
-    }
-
-    pub(crate) fn message(&self, name: &str) -> Option<MessageDescriptor> {
-        self.pool.get_message_by_name(name)
-    }
-}
-
-fn is_proto_source(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("proto"))
-}
-
-fn compile(files: &[&PathBuf], import_dirs: &[PathBuf]) -> Result<DescriptorPool, SchemaLoadError> {
+pub fn compile(
+    files: &[&PathBuf],
+    import_dirs: &[PathBuf],
+) -> Result<DescriptorPool, SchemaLoadError> {
     let resolve = |path: &Path| {
         path.canonicalize().map_err(|source| SchemaLoadError::Read {
             path: path.display().to_string(),

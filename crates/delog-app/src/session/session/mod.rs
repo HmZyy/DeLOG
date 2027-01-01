@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::ingest::proto_schema::{PendingSchema, SchemaPrompter};
+use crate::ingest::mcap_schema::{PendingSchema, SchemaPrompter};
 use delog_core::diagnostics::{Diag, DiagRecord, DiagnosticHub, Severity};
 use delog_core::identity::SourceId;
 use delog_core::ingest::{

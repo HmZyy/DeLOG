@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 use delog_core::identity::SourceId;
 use delog_core::parse_ctl::{CancelToken, ParseCtl};
-use delog_parsers::mcap::{ProtoSchemas, SchemaAnswer, SchemaProvider, SchemaRequest};
+use delog_parsers::mcap::{
+    ImportedSchemas, SchemaAnswer, SchemaKind, SchemaProvider, SchemaRequest,
+};
 use delog_parsers::{LogParser, McapParser, ParseError};
 use support::*;
 
@@ -102,7 +104,7 @@ fn one_request_lists_every_affected_channel_and_the_answer_decodes_them() {
     let dir = proto_dir();
     let proto = dir.path().join("root/test.proto");
     let provider = Provider::new(move |request| {
-        let schemas = ProtoSchemas::load(std::slice::from_ref(&proto), &[]).unwrap();
+        let schemas = ImportedSchemas::load(std::slice::from_ref(&proto), &[]).unwrap();
         Some(SchemaAnswer {
             types: types(
                 request,
@@ -149,7 +151,7 @@ fn channels_left_without_a_type_are_skipped() {
     let path = set.path().to_path_buf();
     let provider = Provider::new(move |request| {
         Some(SchemaAnswer {
-            schemas: ProtoSchemas::load(std::slice::from_ref(&path), &[]).unwrap(),
+            schemas: ImportedSchemas::load(std::slice::from_ref(&path), &[]).unwrap(),
             types: types(request, &[("/imu", "test.v1.Batch")]),
         })
     });
@@ -205,15 +207,23 @@ fn cancelling_the_load_while_asking_ends_it() {
 fn proto_files_resolve_imports_from_the_given_directories() {
     let dir = proto_dir();
     let wrap: Vec<PathBuf> = vec![dir.path().join("root/pkg/wrap.proto")];
-    let error = ProtoSchemas::load(&wrap, &[]).unwrap_err().to_string();
+    let error = ImportedSchemas::load(&wrap, &[]).unwrap_err().to_string();
     assert!(error.contains("test.proto"), "{error}");
-    let schemas = ProtoSchemas::load(&wrap, &[dir.path().join("root")]).unwrap();
-    assert!(schemas.message_names().iter().any(|n| n == "pkg.Wrap"));
-    assert!(schemas.message_names().iter().any(|n| n == "test.v1.Batch"));
+    let schemas = ImportedSchemas::load(&wrap, &[dir.path().join("root")]).unwrap();
+    assert!(schemas.protobuf_names().iter().any(|n| n == "pkg.Wrap"));
     assert!(
-        !schemas.message_names().iter().any(|n| n.ends_with("Entry")),
+        schemas
+            .protobuf_names()
+            .iter()
+            .any(|n| n == "test.v1.Batch")
+    );
+    assert!(
+        !schemas
+            .protobuf_names()
+            .iter()
+            .any(|n| n.ends_with("Entry")),
         "{:?}",
-        schemas.message_names()
+        schemas.protobuf_names()
     );
 }
 
@@ -221,8 +231,142 @@ fn proto_files_resolve_imports_from_the_given_directories() {
 fn a_bad_descriptor_set_is_an_error_not_an_empty_schema() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), [9u8; 40]).unwrap();
-    assert!(ProtoSchemas::load(&[file.path().to_path_buf()], &[]).is_err());
+    assert!(ImportedSchemas::load(&[file.path().to_path_buf()], &[]).is_err());
     std::fs::write(file.path(), []).unwrap();
-    let error = ProtoSchemas::load(&[file.path().to_path_buf()], &[]).unwrap_err();
-    assert!(error.to_string().contains("no message types"), "{error}");
+    let error = ImportedSchemas::load(&[file.path().to_path_buf()], &[]).unwrap_err();
+    assert!(error.to_string().contains("no schemas"), "{error}");
+}
+
+const POSE: &str = r#"{"title":"my.Pose","type":"object","properties":{"x":{"type":"number"},"n":{"type":"integer"}}}"#;
+
+fn json_without_schemas() -> Vec<u8> {
+    mcap_file(|w| {
+        let good = channel(w, "/good", "json", "my.Pose", "jsonschema", POSE.as_bytes());
+        let none = w.add_channel(0, "/none", "json", &BTreeMap::new()).unwrap();
+        let bad = channel(w, "/bad", "json", "Bad", "jsonschema", b"{nope");
+        let odd = channel(w, "/odd", "json", "my.Pose", "other", b"x");
+        let event = channel(w, "/event", "json", "E", "jsonschema", b"{}");
+        for ch in [good, none, bad, odd, event] {
+            message(w, ch, BOOT, BOOT, br#"{"x":1.5,"n":3}"#);
+        }
+    })
+}
+
+fn json_file(dir: &tempfile::TempDir, name: &str, text: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn json_channels_without_a_usable_schema_take_an_imported_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = json_file(&dir, "pose.json", POSE);
+    let provider = Provider::new(move |request| {
+        Some(SchemaAnswer {
+            schemas: ImportedSchemas::load(std::slice::from_ref(&path), &[]).unwrap(),
+            types: types(request, &[("/none", "pose"), ("/bad", "pose")]),
+        })
+    });
+    let parsed = parse_with(json_without_schemas(), &provider);
+    assert_eq!(parsed.topics(), ["bad", "event", "good", "none"]);
+    for topic in ["none", "bad"] {
+        assert_eq!(parsed.topic(topic).f64s("x"), [Some(1.5)]);
+    }
+    parsed.diag("mcap-unsupported-schema");
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let mut listed: Vec<_> = requests[0]
+        .channels
+        .iter()
+        .map(|c| (c.topic.as_str(), c.kind))
+        .collect();
+    listed.sort_by_key(|(topic, _)| *topic);
+    assert_eq!(
+        listed,
+        [
+            ("/bad", SchemaKind::Json),
+            ("/none", SchemaKind::Json),
+            ("/odd", SchemaKind::Json)
+        ]
+    );
+    assert!(requests[0].channels.iter().all(|c| !c.reason.is_empty()));
+}
+
+#[test]
+fn declining_keeps_the_existing_json_diagnostics() {
+    let parsed = parse_with(json_without_schemas(), &Provider::new(|_| None));
+    assert_eq!(parsed.topics(), ["event", "good"]);
+    for code in [
+        "mcap-missing-schema",
+        "mcap-bad-schema",
+        "mcap-unsupported-schema",
+    ] {
+        parsed.diag(code);
+    }
+}
+
+#[test]
+fn a_type_of_the_wrong_kind_is_not_used() {
+    let dir = proto_dir();
+    let files = [
+        dir.path().join("root/test.proto"),
+        json_file(&dir, "pose.json", POSE),
+    ];
+    let provider = Provider::new(move |request| {
+        Some(SchemaAnswer {
+            schemas: ImportedSchemas::load(&files, &[]).unwrap(),
+            types: types(request, &[("/none", "test.v1.Vec3")]),
+        })
+    });
+    let parsed = parse_with(json_without_schemas(), &provider);
+    assert_eq!(parsed.topics(), ["event", "good"]);
+}
+
+#[test]
+fn schemas_match_by_kind_and_by_file_name_or_title() {
+    let dir = proto_dir();
+    let files = [
+        dir.path().join("root/test.proto"),
+        json_file(&dir, "pose.json", POSE),
+    ];
+    let schemas = ImportedSchemas::load(&files, &[]).unwrap();
+    assert_eq!(schemas.names(SchemaKind::Json), ["pose"]);
+    assert!(
+        schemas
+            .names(SchemaKind::Protobuf)
+            .iter()
+            .any(|n| n == "test.v1.Vec3")
+    );
+    assert_eq!(schemas.matching(SchemaKind::Json, "my.Pose"), Some("pose"));
+    assert_eq!(schemas.matching(SchemaKind::Json, "pose"), Some("pose"));
+    assert_eq!(schemas.matching(SchemaKind::Json, ""), None);
+    assert_eq!(schemas.matching(SchemaKind::Json, "test.v1.Vec3"), None);
+    assert_eq!(
+        schemas.matching(SchemaKind::Protobuf, ".test.v1.Vec3"),
+        Some("test.v1.Vec3")
+    );
+}
+
+#[test]
+fn files_with_the_same_name_stay_apart() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let files = [
+        json_file(&a, "pose.json", POSE),
+        json_file(&b, "pose.json", POSE),
+    ];
+    let schemas = ImportedSchemas::load(&files, &[]).unwrap();
+    let names = schemas.names(SchemaKind::Json);
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+}
+
+#[test]
+fn json_files_that_describe_no_fields_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    for text in ["{nope", "[1, 2]", r#"{"x": 1.5}"#] {
+        let path = json_file(&dir, "data.json", text);
+        let error = ImportedSchemas::load(&[path], &[]).unwrap_err().to_string();
+        assert!(error.contains("data.json"), "{error}");
+    }
 }

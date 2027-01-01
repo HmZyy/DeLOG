@@ -6,7 +6,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use delog_core::parse_ctl::ParseCtl;
-use delog_parsers::mcap::{ProtoSchemas, SchemaAnswer, SchemaProvider, SchemaRequest};
+use delog_parsers::mcap::{
+    ImportedSchemas, SchemaAnswer, SchemaKind, SchemaProvider, SchemaRequest,
+};
 
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -57,7 +59,7 @@ impl SchemaProvider for SchemaPrompter {
 
 #[cfg(test)]
 impl PendingSchema {
-    pub fn answer(self, schemas: Option<ProtoSchemas>) {
+    pub fn answer(self, schemas: Option<ImportedSchemas>) {
         let answer = schemas.map(|schemas| SchemaAnswer {
             types: matching_types(&self.request, &schemas),
             schemas,
@@ -66,14 +68,13 @@ impl PendingSchema {
     }
 }
 
-fn matching_types(request: &SchemaRequest, schemas: &ProtoSchemas) -> BTreeMap<u16, String> {
+fn matching_types(request: &SchemaRequest, schemas: &ImportedSchemas) -> BTreeMap<u16, String> {
     request
         .channels
         .iter()
         .filter_map(|channel| {
-            let wanted = channel.schema_name.trim_start_matches('.');
-            let name = schemas.message_names().iter().find(|n| *n == wanted)?;
-            Some((channel.id, name.clone()))
+            let name = schemas.matching(channel.kind, &channel.schema_name)?;
+            Some((channel.id, name.to_owned()))
         })
         .collect()
 }
@@ -87,8 +88,8 @@ enum Picked {
 enum Schemas {
     #[default]
     None,
-    Loading(mpsc::Receiver<Result<ProtoSchemas, String>>),
-    Ready(ProtoSchemas),
+    Loading(mpsc::Receiver<Result<ImportedSchemas, String>>),
+    Ready(ImportedSchemas),
     Failed(String),
 }
 
@@ -116,7 +117,7 @@ impl SchemaDialog {
         let mut open = true;
         let mut load = false;
         let mut skip = false;
-        egui::Window::new("Protobuf Schema")
+        egui::Window::new("MCAP Schema")
             .open(&mut open)
             .collapsible(false)
             .default_pos(ctx.content_rect().center())
@@ -124,18 +125,18 @@ impl SchemaDialog {
             .default_width(520.0)
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "{} has {} protobuf channel(s) without a usable schema.",
+                    "{} has {} channel(s) without a usable schema.",
                     request.file,
                     request.channels.len()
                 ));
-                ui.weak("Choose .proto files or a compiled descriptor set, then a type for each channel.");
+                ui.weak("Choose .proto files, a compiled descriptor set or JSON Schema files, then a type for each channel.");
                 ui.add_space(6.0);
                 self.sources_ui(ui);
                 ui.separator();
                 self.channels_ui(ui, &request);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let ready = !self.types.is_empty();
+                    let ready = matches!(self.schemas, Schemas::Ready(_)) && !self.types.is_empty();
                     load = ui
                         .add_enabled(ready, egui::Button::new("Load Channels"))
                         .clicked();
@@ -204,29 +205,33 @@ impl SchemaDialog {
     }
 
     fn channels_ui(&mut self, ui: &mut egui::Ui, request: &SchemaRequest) {
-        let names = match &self.schemas {
-            Schemas::Ready(schemas) => schemas.message_names(),
-            _ => &[],
-        };
         egui::ScrollArea::vertical()
             .max_height(260.0)
             .show(ui, |ui| {
-                egui::Grid::new("proto_schema_channels")
+                egui::Grid::new("mcap_schema_channels")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         for channel in &request.channels {
+                            let names = match &self.schemas {
+                                Schemas::Ready(schemas) => schemas.names(channel.kind),
+                                _ => &[],
+                            };
                             let named = if channel.schema_name.is_empty() {
                                 "no type name".to_owned()
                             } else {
                                 format!("type {}", channel.schema_name)
                             };
-                            ui.label(&channel.topic)
+                            let kind = match channel.kind {
+                                SchemaKind::Protobuf => "protobuf",
+                                SchemaKind::Json => "JSON",
+                            };
+                            ui.label(format!("{} ({kind})", channel.topic))
                                 .on_hover_text(format!("{named}; {}", channel.reason));
                             let chosen = self.types.get(&channel.id).cloned();
                             let mut next = chosen.clone();
                             ui.add_enabled_ui(!names.is_empty(), |ui| {
-                                egui::ComboBox::from_id_salt(("proto_schema_type", channel.id))
+                                egui::ComboBox::from_id_salt(("mcap_schema_type", channel.id))
                                     .width(300.0)
                                     .selected_text(chosen.as_deref().unwrap_or("Skip"))
                                     .show_ui(ui, |ui| {
@@ -265,10 +270,12 @@ impl SchemaDialog {
                         .map(Picked::ImportDir)
                 } else {
                     rfd::FileDialog::new()
-                        .set_title("Choose protobuf schema files")
+                        .set_title("Choose schema files")
                         .add_filter(
-                            "Protobuf schemas",
-                            &["proto", "desc", "pb", "binpb", "fds", "protoset", "bin"],
+                            "Schemas",
+                            &[
+                                "proto", "json", "desc", "pb", "binpb", "fds", "protoset", "bin",
+                            ],
                         )
                         .add_filter("All files", &["*"])
                         .pick_files()
@@ -304,8 +311,8 @@ impl SchemaDialog {
     }
 
     fn reload(&mut self, ctx: &egui::Context) {
-        self.types.clear();
         if self.files.is_empty() {
+            self.types.clear();
             self.schemas = Schemas::None;
             return;
         }
@@ -316,7 +323,8 @@ impl SchemaDialog {
         let spawned = std::thread::Builder::new()
             .name("delog-schema-load".into())
             .spawn(move || {
-                let loaded = ProtoSchemas::load(&files, &dirs).map_err(|error| error.to_string());
+                let loaded =
+                    ImportedSchemas::load(&files, &dirs).map_err(|error| error.to_string());
                 let _ = tx.send(loaded);
                 ctx.request_repaint();
             });
@@ -360,7 +368,15 @@ impl SchemaDialog {
         let (Schemas::Ready(schemas), Some(pending)) = (&self.schemas, self.queue.front()) else {
             return;
         };
-        self.types = matching_types(&pending.request, schemas);
+        let mut types = matching_types(&pending.request, schemas);
+        for channel in &pending.request.channels {
+            if let Some(chosen) = self.types.get(&channel.id)
+                && schemas.names(channel.kind).contains(chosen)
+            {
+                types.insert(channel.id, chosen.clone());
+            }
+        }
+        self.types = types;
     }
 
     fn accept(&mut self) {
@@ -410,6 +426,11 @@ mod tests {
                 .enumerate()
                 .map(|(id, name)| SchemaChannel {
                     id: id as u16,
+                    kind: if name.starts_with("json") {
+                        SchemaKind::Json
+                    } else {
+                        SchemaKind::Protobuf
+                    },
                     topic: format!("/t{id}"),
                     schema_name: (*name).to_owned(),
                     reason: "no schema is embedded".into(),
@@ -478,7 +499,7 @@ mod tests {
         asked.dialog.accept();
         let answer = asked.worker.join().unwrap().expect("answer");
         assert_eq!(answer.types, BTreeMap::from([(0, "p.A".to_owned())]));
-        assert_eq!(answer.schemas.message_names(), ["p.A", "p.B"]);
+        assert_eq!(answer.schemas.protobuf_names(), ["p.A", "p.B"]);
         assert!(asked.dialog.queue.is_empty());
     }
 
@@ -526,5 +547,23 @@ mod tests {
         assert!(first.dialog.files.is_empty() && first.dialog.types.is_empty());
         first.dialog.skip();
         assert!(second.worker.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn adding_a_json_schema_keeps_the_type_already_chosen() {
+        let (dir, path) = proto(PROTO);
+        let mut asked = ask(&["p.Other", "json_pose"]);
+        load(&mut asked.dialog, &path);
+        asked.dialog.types.insert(0, "p.B".to_owned());
+        let json = dir.path().join("json_pose.json");
+        std::fs::write(&json, r#"{"properties":{"x":{"type":"number"}}}"#).unwrap();
+        load(&mut asked.dialog, &json);
+        let expected = BTreeMap::from([(0, "p.B".to_owned()), (1, "json_pose".to_owned())]);
+        assert_eq!(asked.dialog.types, expected);
+        asked.dialog.accept();
+        assert_eq!(
+            asked.worker.join().unwrap().expect("answer").types,
+            expected
+        );
     }
 }
