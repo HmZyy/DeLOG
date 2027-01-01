@@ -14,6 +14,8 @@ arrow = { workspace = true }
 bytes = { workspace = true }
 mavlink = { workspace = true }
 mcap = { workspace = true }
+zstd = { workspace = true }
+lz4 = { workspace = true }
 parquet = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }

@@ -2,7 +2,7 @@
 //!
 //! `scan` classifies every channel by message and schema encoding, from the
 //! summary section or, when that is missing or damaged, by a linear pass. Each
-//! channel is then handed to its decoder while `LinearReader` streams the file,
+//! channel is then handed to its decoder while `Records` streams the file,
 //! so the whole file is never held in memory.
 //!
 //! One DeLOG topic is emitted per channel, named from the MCAP topic with `/`
@@ -23,6 +23,7 @@
 
 mod json;
 mod protobuf;
+mod records;
 mod ros2;
 mod scan;
 
@@ -43,12 +44,12 @@ use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::{TimeRange, TimestampUs};
 use mcap::records::Record;
-use mcap::sans_io::linear_reader::LinearReadEvent;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
 use self::json::{FieldDtype, Scalar, WantedNode};
 use self::protobuf::{MessageTime, ProtobufChannel};
+use self::records::{ReadError, Records};
 use self::scan::{ChannelEncoding, Scan, ScannedSchema};
 
 /// The 8-byte MCAP magic that opens and closes every file.
@@ -259,7 +260,6 @@ impl<'a> Decoder<'a> {
             Err(ParseError::Cancelled) => return self.cancelled(),
             Err(error) => return Err(error),
         }
-        src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
         if !self.scan.is_json_only() {
             self.diag(Diag::info("mcap-channels", self.scan.describe()));
         }
@@ -270,34 +270,32 @@ impl<'a> Decoder<'a> {
             }
         }
 
-        let mut reader = scan::reader(self.total_bytes);
-        let mut bytes_read = 0u64;
+        let mut reader = Records::from_start(src, self.total_bytes).map_err(ParseError::Io)?;
+        let mut reported = 0u64;
         let mut index = 0u64;
 
-        while let Some(event) = reader.next_event() {
+        loop {
+            let bytes_read = reader.bytes_read();
+            if bytes_read != reported && self.total_bytes > 0 {
+                reported = bytes_read;
+                self.ctl.report_fraction(
+                    self.sink,
+                    (bytes_read as f32 / self.total_bytes as f32).min(1.0),
+                );
+            }
+            let Some(next) = reader.next() else {
+                break;
+            };
             if self.ctl.cancelled_at(index) {
                 return self.cancelled();
             }
-            match event {
-                Ok(LinearReadEvent::ReadRequest(need)) => {
-                    scan::fill(&mut reader, src, need, &mut bytes_read, self.total_bytes)
-                        .map_err(ParseError::Io)?;
-                    if self.total_bytes > 0 {
-                        self.ctl.report_fraction(
-                            self.sink,
-                            (bytes_read as f32 / self.total_bytes as f32).min(1.0),
-                        );
-                    }
-                }
-                Ok(LinearReadEvent::Record { opcode, data }) => {
-                    match mcap::parse_record(opcode, data) {
-                        Ok(record) => self.handle_record(record, &mut index),
-                        Err(error) => {
-                            self.note_stream_error(&error);
-                            break;
-                        }
-                    }
-                }
+            let parsed = match next {
+                Ok((opcode, data)) => records::parse(opcode, data),
+                Err(ReadError::Io(error)) => return Err(ParseError::Io(error)),
+                Err(ReadError::Format(error)) => Err(error),
+            };
+            match parsed {
+                Ok(record) => self.handle_record(record, &mut index),
                 Err(error) => {
                     self.note_stream_error(&error);
                     break;

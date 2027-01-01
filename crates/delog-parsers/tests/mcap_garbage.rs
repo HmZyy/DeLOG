@@ -109,3 +109,59 @@ fn a_huge_claimed_length_never_sizes_an_allocation() {
         let _ = McapParser.parse(src, &mut Collect::default(), &ctl);
     }
 }
+
+fn finishes(bytes: Vec<u8>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        run(bytes);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the parser must finish");
+}
+
+fn find_record(file: &[u8], wanted: u8) -> usize {
+    let mut at = 8;
+    while file[at] != wanted {
+        let len = u64::from_le_bytes(file[at + 1..at + 9].try_into().unwrap());
+        at += 9 + len as usize;
+    }
+    at
+}
+
+#[test]
+fn a_chunk_shorter_than_its_compressed_data_ends_the_file() {
+    for compression in [mcap::Compression::Zstd, mcap::Compression::Lz4] {
+        let options = mcap::WriteOptions::new().compression(Some(compression));
+        let mut file = write_mcap(options, |w| {
+            let ch = channel(w, "/a", "json", "", "", b"");
+            for i in 0..200 {
+                message(w, ch, i, i, format!("{{\"a\":{}}}", i * 7919).as_bytes());
+            }
+        });
+        let chunk = find_record(&file, 6) + 9;
+        let name = u32::from_le_bytes(file[chunk + 28..chunk + 32].try_into().unwrap()) as usize;
+        let at = chunk + 32 + name;
+        let size = u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+        for short in [size - 1, size / 2, 5, 0] {
+            file[at..at + 8].copy_from_slice(&short.to_le_bytes());
+            file.truncate(at + 8 + size as usize);
+            finishes(file.clone());
+        }
+    }
+}
+
+#[test]
+fn short_records_never_panic() {
+    for opcode in 1..=0x10u8 {
+        for len in 0..64usize {
+            for fill in [0u8, 1, 0x7f, 0xff] {
+                let mut file = b"\x89MCAP0\r\n".to_vec();
+                file.push(opcode);
+                file.extend((len as u64).to_le_bytes());
+                file.extend(vec![fill; len]);
+                run(file);
+            }
+        }
+    }
+}
