@@ -711,6 +711,7 @@ impl<'a> Decoder<'a> {
             source_meta: SourceMetadata {
                 params,
                 auto_markers: Vec::new(),
+                images: Vec::new(),
             },
         }
     }
