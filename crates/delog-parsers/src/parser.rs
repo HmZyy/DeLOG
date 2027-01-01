@@ -5,6 +5,8 @@ use std::sync::Arc;
 use delog_core::ingest::{IngestSink, ParseSummary};
 use delog_core::parse_ctl::ParseCtl;
 
+use crate::mcap::SchemaProvider;
+
 /// Bytes of file head handed to [`LogParser::sniff`].
 pub const SNIFF_HEAD_LEN: usize = 4096;
 
@@ -52,6 +54,17 @@ pub trait LogParser: Send + Sync {
         sink: &mut dyn IngestSink,
         ctl: &ParseCtl,
     ) -> Result<ParseSummary, ParseError>;
+
+    fn parse_interactive(
+        &self,
+        src: Box<dyn ReadSeek>,
+        sink: &mut dyn IngestSink,
+        ctl: &ParseCtl,
+        schemas: &dyn SchemaProvider,
+    ) -> Result<ParseSummary, ParseError> {
+        let _ = schemas;
+        self.parse(src, sink, ctl)
+    }
 }
 
 /// Only framing/IO failures abort; record corruption is a diagnostic.

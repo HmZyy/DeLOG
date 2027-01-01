@@ -1,25 +1,34 @@
 //! MCAP container parser.
 //!
-//! The container is decoded with `mcap::sans_io::LinearReader`; this module maps
-//! its channels onto DeLOG topics without buffering the whole file in memory.
-//! An MCAP file is a sequence of records framed by the magic `\x89MCAP0\r\n`;
-//! schemas define each channel's JSON Schema, channels pair a schema with a
-//! topic, and messages carry a channel id, a wall-clock `log_time` and a JSON
-//! payload (usually compressed inside chunks).
+//! `scan` classifies every channel by message and schema encoding, from the
+//! summary section or, when that is missing or damaged, by a linear pass. Each
+//! channel is then handed to its decoder while `LinearReader` streams the file,
+//! so the whole file is never held in memory.
 //!
 //! One DeLOG topic is emitted per channel, named from the MCAP topic with `/`
-//! replaced by `.` so the browser groups families. JSON Schemas are flattened
-//! recursively (`a.b.c`, `a[i]`, `a[i].b`) with `$ref` resolution and no fields
-//! dropped by name. Empty-object schemas (e.g. event or heartbeat channels) emit
-//! a single `event: Int64` column. Every message emits one row (no coalescing).
-//! `log_time` (ns since the Unix epoch) becomes absolute µs, matching the tlog
-//! parser.
+//! replaced by `.` so the browser groups families. Row time is `log_time`
+//! (nanoseconds from whatever epoch the recorder used) as canonical µs.
 //!
-//! Channels whose schema declares a base64 blob (embedded media) or whose
-//! encoding is not JSON + JSON Schema are skipped. A warning is emitted if a
-//! file yields no topics because every channel was skipped.
+//! JSON channels: JSON Schemas are flattened recursively (`a.b.c`, `a[i]`,
+//! `a[i].b`) with `$ref` resolution and no fields dropped by name. Empty-object
+//! schemas (e.g. event or heartbeat channels) emit a single `event: Int64`
+//! column. Every message emits one row (no coalescing). Channels whose schema
+//! declares a base64 blob are skipped.
+//!
+//! Protobuf channels: decoded from the embedded descriptor set. Repeated
+//! messages become child topics and `bytes` become a byte count.
+//!
+//! ROS 2 and other encodings are reported and skipped. A warning is emitted if
+//! a file yields no topics because every channel was skipped.
 
 mod json;
+mod protobuf;
+mod ros2;
+mod scan;
+
+pub use protobuf::schema::{
+    ProtoSchemas, SchemaAnswer, SchemaChannel, SchemaLoadError, SchemaProvider, SchemaRequest,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, SeekFrom};
@@ -34,11 +43,13 @@ use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::{TimeRange, TimestampUs};
 use mcap::records::Record;
-use mcap::sans_io::linear_reader::{LinearReadEvent, LinearReader};
+use mcap::sans_io::linear_reader::LinearReadEvent;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
 use self::json::{FieldDtype, Scalar, WantedNode};
+use self::protobuf::{MessageTime, ProtobufChannel};
+use self::scan::{ChannelEncoding, Scan, ScannedSchema};
 
 /// The 8-byte MCAP magic that opens and closes every file.
 const MAGIC: &[u8; 8] = b"\x89MCAP0\r\n";
@@ -48,6 +59,8 @@ const BATCH_ROWS: usize = 8192;
 
 /// First, then every Nth, occurrence of a repeating problem is diagnosed.
 const DIAG_INTERVAL: u64 = 1024;
+
+const UNIX_2000_NS: u64 = 946_684_800_000_000_000;
 
 #[derive(Debug, Default)]
 pub struct McapParser;
@@ -67,27 +80,41 @@ impl LogParser for McapParser {
 
     fn parse(
         &self,
-        mut src: Box<dyn ReadSeek>,
+        src: Box<dyn ReadSeek>,
         sink: &mut dyn IngestSink,
         ctl: &ParseCtl,
     ) -> Result<ParseSummary, ParseError> {
-        let len = src.seek(SeekFrom::End(0)).map_err(ParseError::Io)?;
-        src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
-        let mut magic = [0u8; MAGIC.len()];
-        if src.read_exact(&mut magic).is_err() || &magic != MAGIC {
-            return Err(ParseError::Setup {
-                detail: "not an MCAP file (bad magic)".into(),
-            });
-        }
-        src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
+        parse_file(src, sink, ctl, None)
+    }
 
-        Decoder::new(sink, ctl, len).run(src.as_mut())
+    fn parse_interactive(
+        &self,
+        src: Box<dyn ReadSeek>,
+        sink: &mut dyn IngestSink,
+        ctl: &ParseCtl,
+        schemas: &dyn SchemaProvider,
+    ) -> Result<ParseSummary, ParseError> {
+        parse_file(src, sink, ctl, Some(schemas))
     }
 }
 
-struct OwnedSchema {
-    encoding: String,
-    data: Vec<u8>,
+fn parse_file(
+    mut src: Box<dyn ReadSeek>,
+    sink: &mut dyn IngestSink,
+    ctl: &ParseCtl,
+    schemas: Option<&dyn SchemaProvider>,
+) -> Result<ParseSummary, ParseError> {
+    let len = src.seek(SeekFrom::End(0)).map_err(ParseError::Io)?;
+    src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
+    let mut magic = [0u8; MAGIC.len()];
+    if src.read_exact(&mut magic).is_err() || &magic != MAGIC {
+        return Err(ParseError::Setup {
+            detail: "not an MCAP file (bad magic)".into(),
+        });
+    }
+    src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
+
+    Decoder::new(sink, ctl, len).run(src.as_mut(), schemas)
 }
 
 struct OwnedChannel {
@@ -102,6 +129,7 @@ enum ChannelPlan {
     Numeric(Box<NumericTopic>),
     /// Empty-object event/heartbeat channel: emits one `event: Int64` row per message.
     Event(Box<EventTopic>),
+    Protobuf(Box<ProtobufChannel>),
     /// Structurally valid but nothing to emit (unsupported encoding or media).
     Skipped,
 }
@@ -173,7 +201,7 @@ struct Decoder<'a> {
     ctl: &'a ParseCtl,
     source: SourceId,
     total_bytes: u64,
-    schemas: HashMap<u16, Arc<OwnedSchema>>,
+    schemas: HashMap<u16, Arc<ScannedSchema>>,
     channels: HashMap<u16, OwnedChannel>,
     plans: HashMap<u16, ChannelPlan>,
     topic_names: HashSet<String>,
@@ -187,6 +215,10 @@ struct Decoder<'a> {
     stream_errors: u64,
     bad_json: u64,
     drift: u64,
+    scan: Scan,
+    first_log_ns: Option<u64>,
+    protobuf_topics: u64,
+    answer: Option<SchemaAnswer>,
 }
 
 impl<'a> Decoder<'a> {
@@ -210,26 +242,46 @@ impl<'a> Decoder<'a> {
             stream_errors: 0,
             bad_json: 0,
             drift: 0,
+            scan: Scan::default(),
+            first_log_ns: None,
+            protobuf_topics: 0,
+            answer: None,
         }
     }
 
-    fn run(mut self, src: &mut dyn Read) -> Result<ParseSummary, ParseError> {
-        let mut reader = LinearReader::new();
+    fn run(
+        mut self,
+        src: &mut dyn ReadSeek,
+        schemas: Option<&dyn SchemaProvider>,
+    ) -> Result<ParseSummary, ParseError> {
+        match scan::scan(src, self.total_bytes, self.ctl) {
+            Ok(scan) => self.scan = scan,
+            Err(ParseError::Cancelled) => return self.cancelled(),
+            Err(error) => return Err(error),
+        }
+        src.seek(SeekFrom::Start(0)).map_err(ParseError::Io)?;
+        if !self.scan.is_json_only() {
+            self.diag(Diag::info("mcap-channels", self.scan.describe()));
+        }
+        if let Some(schemas) = schemas {
+            self.request_schemas(schemas);
+            if self.ctl.is_cancelled() {
+                return self.cancelled();
+            }
+        }
+
+        let mut reader = scan::reader(self.total_bytes);
         let mut bytes_read = 0u64;
         let mut index = 0u64;
 
         while let Some(event) = reader.next_event() {
             if self.ctl.cancelled_at(index) {
-                self.finish();
-                let summary = self.summary();
-                self.sink.close_source(self.source, summary);
-                return Err(ParseError::Cancelled);
+                return self.cancelled();
             }
             match event {
                 Ok(LinearReadEvent::ReadRequest(need)) => {
-                    let written = src.read(reader.insert(need)).map_err(ParseError::Io)?;
-                    bytes_read = bytes_read.saturating_add(written as u64);
-                    reader.notify_read(written);
+                    scan::fill(&mut reader, src, need, &mut bytes_read, self.total_bytes)
+                        .map_err(ParseError::Io)?;
                     if self.total_bytes > 0 {
                         self.ctl.report_fraction(
                             self.sink,
@@ -255,6 +307,7 @@ impl<'a> Decoder<'a> {
 
         self.finish();
         if self.emitted_topics.is_empty()
+            && self.protobuf_topics == 0
             && !self.plans.is_empty()
             && self
                 .plans
@@ -274,12 +327,48 @@ impl<'a> Decoder<'a> {
         Ok(summary)
     }
 
+    fn request_schemas(&mut self, provider: &dyn SchemaProvider) {
+        let channels: Vec<SchemaChannel> = self
+            .scan
+            .channels
+            .iter()
+            .filter(|(_, channel)| {
+                channel.encoding() == ChannelEncoding::Protobuf && channel.messages != Some(0)
+            })
+            .filter_map(|(&id, channel)| {
+                let schema = channel.schema.as_ref();
+                Some(SchemaChannel {
+                    id,
+                    topic: channel.topic.clone(),
+                    schema_name: schema.map_or_else(String::new, |s| s.name.clone()),
+                    reason: protobuf::schema::embedded_type(schema).err()?,
+                })
+            })
+            .collect();
+        if channels.is_empty() {
+            return;
+        }
+        let request = SchemaRequest {
+            file: self.ctl.label().to_owned(),
+            channels,
+        };
+        self.answer = provider.request(request, self.ctl);
+    }
+
+    fn cancelled(mut self) -> Result<ParseSummary, ParseError> {
+        self.finish();
+        let summary = self.summary();
+        self.sink.close_source(self.source, summary);
+        Err(ParseError::Cancelled)
+    }
+
     fn handle_record(&mut self, record: Record<'_>, index: &mut u64) {
         match record {
             Record::Schema { header, data } => {
                 self.schemas.insert(
                     header.id,
-                    Arc::new(OwnedSchema {
+                    Arc::new(ScannedSchema {
+                        name: header.name,
                         encoding: header.encoding,
                         data: data.into_owned(),
                     }),
@@ -296,7 +385,11 @@ impl<'a> Decoder<'a> {
                 );
             }
             Record::Message { header, data } => {
-                self.ingest_message(header.channel_id, header.log_time, &data);
+                let time = MessageTime {
+                    log_ns: header.log_time,
+                    publish_ns: header.publish_time,
+                };
+                self.ingest_message(header.channel_id, time, &data);
                 *index += 1;
             }
             Record::Metadata(meta) => {
@@ -316,7 +409,9 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn ingest_message(&mut self, channel_id: u16, log_time: u64, data: &[u8]) {
+    fn ingest_message(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+        let log_time = time.log_ns;
+        self.first_log_ns = Some(self.first_log_ns.map_or(log_time, |t| t.min(log_time)));
         if !self.plans.contains_key(&channel_id) {
             let Some(channel) = self.channels.get(&channel_id) else {
                 self.note_unknown_channel(channel_id);
@@ -329,36 +424,52 @@ impl<'a> Decoder<'a> {
             } else {
                 self.schemas.get(&channel.schema_id).cloned()
             };
-            let plan = self.build_plan(&topic, &message_encoding, schema.as_deref());
+            let plan = self.build_plan(channel_id, &topic, &message_encoding, schema.as_deref());
             self.plans.insert(channel_id, plan);
         }
-        // ns since the Unix epoch -> canonical µs. `u64::MAX / 1000` still fits
+        // ns from the recorder's epoch -> canonical µs. `u64::MAX / 1000` still fits
         // an i64, so the cast cannot wrap.
         let ts_us = (log_time / 1000) as i64;
 
         enum Kind {
             Numeric,
             Event,
+            Protobuf,
             Skipped,
         }
         let kind = match self.plans.get(&channel_id) {
             Some(ChannelPlan::Numeric(_)) => Kind::Numeric,
             Some(ChannelPlan::Event(_)) => Kind::Event,
+            Some(ChannelPlan::Protobuf(_)) => Kind::Protobuf,
             Some(ChannelPlan::Skipped) | None => Kind::Skipped,
         };
         match kind {
             Kind::Numeric => self.ingest_numeric(channel_id, ts_us, data),
             Kind::Event => self.ingest_event(channel_id, ts_us),
+            Kind::Protobuf => self.ingest_protobuf(channel_id, time, data),
             Kind::Skipped => {}
         }
     }
 
     fn build_plan(
         &mut self,
+        channel_id: u16,
         topic: &str,
         message_encoding: &str,
-        schema: Option<&OwnedSchema>,
+        schema: Option<&ScannedSchema>,
     ) -> ChannelPlan {
+        let schema_encoding = schema.map_or("", |s| s.encoding.as_str());
+        match ChannelEncoding::classify(message_encoding, schema_encoding) {
+            ChannelEncoding::Protobuf => {
+                return self.build_protobuf_plan(channel_id, topic, schema);
+            }
+            ChannelEncoding::Ros2 => {
+                let name = schema.map_or("", |s| s.name.as_str());
+                self.diag(ros2::unsupported(topic, name, schema_encoding));
+                return ChannelPlan::Skipped;
+            }
+            ChannelEncoding::Json | ChannelEncoding::Other => {}
+        }
         if message_encoding != "json" {
             self.diag(Diag::info(
                 "mcap-unsupported-encoding",
@@ -450,6 +561,73 @@ impl<'a> Decoder<'a> {
             ts: Int64Builder::new(),
             rows: 0,
         }))
+    }
+
+    fn build_protobuf_plan(
+        &mut self,
+        channel_id: u16,
+        topic: &str,
+        schema: Option<&ScannedSchema>,
+    ) -> ChannelPlan {
+        let chosen = self.answer.as_ref().and_then(|answer| {
+            let name = answer.types.get(&channel_id)?;
+            answer.schemas.message(name)
+        });
+        let message = match chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok) {
+            Ok(message) => message,
+            Err(reason) => {
+                let name = schema.map_or("", |s| s.name.as_str());
+                self.diag(Diag::warning(
+                    "mcap-protobuf-schema",
+                    format!("channel `{topic}` (type `{name}`): {reason}; skipped"),
+                ));
+                return ChannelPlan::Skipped;
+            }
+        };
+        let base = self.unique_name(&sanitize_topic(topic));
+        let channel = ProtobufChannel::new(topic, &message, |path| {
+            if path.is_empty() {
+                base.clone()
+            } else {
+                self.child_name(&format!("{base}.{path}"))
+            }
+        });
+        match channel {
+            Ok(channel) => {
+                if let Some(diag) = channel.limits() {
+                    self.diag(diag);
+                }
+                ChannelPlan::Protobuf(Box::new(channel))
+            }
+            Err(error) => {
+                self.diag(Diag::warning(
+                    "mcap-bad-topic",
+                    format!("channel `{topic}`: {error}; skipped"),
+                ));
+                ChannelPlan::Skipped
+            }
+        }
+    }
+
+    fn ingest_protobuf(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+        let source = self.source;
+        if let Some(ChannelPlan::Protobuf(channel)) = self.plans.get_mut(&channel_id) {
+            let output = channel.append(time, data, source);
+            self.submit_output(output);
+        }
+    }
+
+    fn submit_output(&mut self, output: protobuf::Output) {
+        for batch in output.batches {
+            self.row_count += batch.rows() as u64;
+            if let Some(range) = batch_range(&batch) {
+                self.time_range = Some(self.time_range.map_or(range, |r| r.union(range)));
+            }
+            self.sink.submit(batch);
+        }
+        for diag in output.diags {
+            self.diag(diag);
+        }
     }
 
     fn ingest_event(&mut self, channel_id: u16, ts_us: TimestampUs) {
@@ -556,8 +734,18 @@ impl<'a> Decoder<'a> {
     /// Flush partial batches.
     fn finish(&mut self) {
         let source = self.source;
-        let ids: Vec<u16> = self.plans.keys().copied().collect();
+        let mut ids: Vec<u16> = self.plans.keys().copied().collect();
+        ids.sort_unstable();
         for id in ids {
+            if matches!(self.plans.get(&id), Some(ChannelPlan::Protobuf(_)))
+                && let Some(ChannelPlan::Protobuf(channel)) =
+                    self.plans.insert(id, ChannelPlan::Skipped)
+            {
+                self.protobuf_topics += channel.topics();
+                let output = channel.finish(source);
+                self.submit_output(output);
+                continue;
+            }
             let batch = match self.plans.get_mut(&id) {
                 Some(ChannelPlan::Numeric(topic)) if topic.rows > 0 => {
                     Some(topic.take_batch(source))
@@ -578,9 +766,23 @@ impl<'a> Decoder<'a> {
 
     fn summary(&self) -> ParseSummary {
         let mut params = self.source_params.clone();
+        if !self.scan.is_json_only() {
+            let mut add = |name: &str, value: String| {
+                params.push(SourceParam {
+                    name: name.to_owned(),
+                    ty: "string".to_owned(),
+                    value,
+                    default: None,
+                });
+            };
+            add("mcap.channels", self.scan.describe());
+            if let Some(first) = self.first_log_ns {
+                add("mcap.time_base", time_base(first));
+            }
+        }
         params.sort_by(|a, b| a.name.cmp(&b.name));
         ParseSummary {
-            topic_count: self.emitted_topics.len() as u64,
+            topic_count: self.emitted_topics.len() as u64 + self.protobuf_topics,
             row_count: self.row_count,
             time_range: self.time_range,
             diagnostics: self.diagnostics,
@@ -589,6 +791,23 @@ impl<'a> Decoder<'a> {
                 auto_markers: Vec::new(),
             },
         }
+    }
+
+    fn child_name(&mut self, base: &str) -> String {
+        let taken = |name: &str| {
+            self.scan
+                .channels
+                .values()
+                .any(|channel| sanitize_topic(&channel.topic) == name)
+        };
+        let mut name = base.to_owned();
+        let mut n = 2;
+        while taken(&name) || self.topic_names.contains(&name) {
+            name = format!("{base}#{n}");
+            n += 1;
+        }
+        self.topic_names.insert(name.clone());
+        name
     }
 
     /// Names are unique per source; a collision (e.g. `A/B` and `A.B` both
@@ -717,6 +936,19 @@ impl Col {
             Self::Str(builder) => Arc::new(builder.finish()),
         }
     }
+}
+
+fn time_base(first_log_ns: u64) -> String {
+    if first_log_ns >= UNIX_2000_NS {
+        "Unix time".to_owned()
+    } else {
+        "not Unix time (for example, time since boot)".to_owned()
+    }
+}
+
+fn batch_range(batch: &ParsedBatch) -> Option<TimeRange> {
+    let times = batch.timestamps.values();
+    TimeRange::new(*times.iter().min()?, *times.iter().max()?)
 }
 
 fn dtype_of(dtype: FieldDtype) -> DataType {
