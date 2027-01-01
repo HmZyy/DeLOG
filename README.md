@@ -15,10 +15,10 @@ it in Python - both file parsers and analysis scripts - without recompiling.
   sniffing and a manual-override picker. Structured DéLOG Parquet files open
   automatically; generic Parquet files use their first Arrow timestamp column as the
   time axis, or the row number when there is none.
-- **MCAP with protobuf** - channels are decoded from the schema embedded in the file.
-  If a schema is missing or unusable, DéLOG asks for `.proto` files or a compiled
-  descriptor set; skipping the prompt still loads the other channels. Repeated
-  messages become child topics with one row per element, timed by the element's own
+- **MCAP schemas** - channels are decoded from the schema embedded in the file.
+  If a schema is missing or unusable, DéLOG asks for `.proto` files, a
+  compiled descriptor set or JSON Schema files; skipping the prompt still loads the other channels. Repeated
+  protobuf messages become child topics with one row per element, timed by the element's own
   stamp when it is on the message clock. Images and other `bytes` fields are imported
   as a size only. ROS 2 channels are recognized and reported, but not decoded yet.
 - **Live MAVLink telemetry** - stream from a vehicle over UDP, TCP, or serial through the

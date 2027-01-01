@@ -904,7 +904,7 @@ fn open_without_schema(answer_with: Option<&str>) -> Session {
     let schemas = answer_with.map(|text| {
         let path = dir.path().join("batch.proto");
         std::fs::write(&path, text).unwrap();
-        delog_parsers::mcap::ProtoSchemas::load(&[path], &[]).unwrap()
+        delog_parsers::mcap::ImportedSchemas::load(&[path], &[]).unwrap()
     });
     session.open_path(fixture, None);
     requests

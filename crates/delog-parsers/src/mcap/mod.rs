@@ -27,9 +27,11 @@ mod protobuf;
 mod records;
 mod ros2;
 mod scan;
+mod schema_request;
 
-pub use protobuf::schema::{
-    ProtoSchemas, SchemaAnswer, SchemaChannel, SchemaLoadError, SchemaProvider, SchemaRequest,
+pub use schema_request::{
+    ImportedSchemas, SchemaAnswer, SchemaChannel, SchemaKind, SchemaLoadError, SchemaProvider,
+    SchemaRequest,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -266,23 +268,7 @@ impl<'a> Decoder<'a> {
     }
 
     fn request_schemas(&mut self, provider: &dyn SchemaProvider) {
-        let channels: Vec<SchemaChannel> = self
-            .scan
-            .channels
-            .iter()
-            .filter(|(_, channel)| {
-                channel.encoding() == ChannelEncoding::Protobuf && channel.messages != Some(0)
-            })
-            .filter_map(|(&id, channel)| {
-                let schema = channel.schema.as_ref();
-                Some(SchemaChannel {
-                    id,
-                    topic: channel.topic.clone(),
-                    schema_name: schema.map_or_else(String::new, |s| s.name.clone()),
-                    reason: protobuf::schema::embedded_type(schema).err()?,
-                })
-            })
-            .collect();
+        let channels = schema_request::channels_without_schema(&self.scan);
         if channels.is_empty() {
             return;
         }
@@ -415,7 +401,8 @@ impl<'a> Decoder<'a> {
             ));
             return ChannelPlan::Skipped;
         }
-        let Some(schema) = schema else {
+        let imported = self.answer.as_ref().and_then(|a| a.json_schema(channel_id));
+        let Some(schema) = imported.as_ref().or(schema) else {
             self.diag(Diag::warning(
                 "mcap-missing-schema",
                 format!("channel `{topic}` has no schema; skipped"),
@@ -507,10 +494,7 @@ impl<'a> Decoder<'a> {
         topic: &str,
         schema: Option<&ScannedSchema>,
     ) -> ChannelPlan {
-        let chosen = self.answer.as_ref().and_then(|answer| {
-            let name = answer.types.get(&channel_id)?;
-            answer.schemas.message(name)
-        });
+        let chosen = self.answer.as_ref().and_then(|a| a.message(channel_id));
         let message = match chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok) {
             Ok(message) => message,
             Err(reason) => {
