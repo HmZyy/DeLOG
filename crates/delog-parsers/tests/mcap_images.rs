@@ -276,3 +276,181 @@ fn an_imported_schema_reveals_images_too() {
     let topic = &summary.source_meta.images[0];
     assert_eq!(stored(&file, &topic.frames[0]), pixels(3));
 }
+
+fn info(sequence: u64) -> Vec<u8> {
+    encode(
+        &pool_from(IMAGES),
+        "odd.names.v9.Info",
+        &format!("sequence: {sequence} parts {{ id: 1 }}"),
+    )
+}
+
+fn with_companions(frame_lag: u64, companions: &[(&str, &[u64])]) -> Parsed {
+    let pool = pool_from(IMAGES);
+    parse(mcap_file(|w| {
+        let rows = encode(&pool, "odd.names.v9.Info", "sequence: 1 parts { id: 1 }");
+        for (topic, stamps) in companions {
+            let ch = proto_channel(w, &pool, topic, "odd.names.v9.Info");
+            for &at in *stamps {
+                message(w, ch, at + LAG, at, &rows);
+            }
+        }
+        let ch = proto_channel(w, &pool, "/rig/left", "odd.names.v9.Grid");
+        for i in 0..4 {
+            let t = taken(i);
+            let data = encode(&pool, "odd.names.v9.Grid", &grid(t, &pixels(i)));
+            message(w, ch, t + frame_lag, t, &data);
+        }
+    }))
+}
+
+fn us(stamps: &[u64]) -> Vec<i64> {
+    stamps.iter().map(|ns| (ns / 1000) as i64).collect()
+}
+
+#[test]
+fn rows_that_share_a_frame_stamp_sit_at_the_capture_time() {
+    let edges = [taken(0) - 7 * MS, taken(1), taken(2), taken(3) + PERIOD];
+    let parsed = with_companions(LAG, &[("/meta", &edges)]);
+    assert_eq!(parsed.topic("rig.left").times, us(&[0, 1, 2, 3].map(taken)));
+    assert_eq!(parsed.topic("meta").times, us(&edges));
+    assert_eq!(
+        parsed.topic("meta").u64s("_log_time_ns"),
+        edges.map(|t| Some(t + LAG))
+    );
+    let range = parsed.summary.time_range.unwrap();
+    assert_eq!(range.min_us, us(&[edges[0]])[0]);
+    assert_eq!(parsed.summary.row_count, 12);
+}
+
+#[test]
+fn the_time_range_starts_at_the_first_frame() {
+    let parsed = with_companions(LAG, &[]);
+    assert_eq!(
+        parsed.summary.time_range.unwrap().min_us,
+        us(&[taken(0)])[0]
+    );
+}
+
+#[test]
+fn rows_that_only_resemble_frames_keep_their_log_time() {
+    let logged = |stamps: &[u64]| us(&stamps.iter().map(|t| t + LAG).collect::<Vec<_>>());
+    let off_by_one = [taken(0), taken(1), taken(2) + 1];
+    let single = [taken(1)];
+    let outside = [taken(3) + SEC, taken(3) + 2 * SEC];
+    let meta = [taken(0), taken(1)];
+    let parsed = with_companions(
+        LAG,
+        &[
+            ("/near", &off_by_one),
+            ("/single", &single),
+            ("/outside", &outside),
+            ("/meta", &meta),
+        ],
+    );
+    assert_eq!(parsed.topic("near").times, logged(&off_by_one));
+    assert_eq!(parsed.topic("single").times, logged(&single));
+    assert_eq!(parsed.topic("outside").times, logged(&outside));
+    assert_eq!(parsed.topic("meta").times, us(&meta));
+    assert_eq!(parsed.topic("meta.parts").times, logged(&meta));
+}
+
+#[test]
+fn nothing_moves_when_frames_fall_back_to_the_log_time() {
+    let meta = [taken(0), taken(1)];
+    let parsed = with_companions(5 * SEC, &[("/meta", &meta)]);
+    assert_eq!(parsed.topic("meta").times, us(&meta.map(|t| t + LAG)));
+    assert_eq!(
+        parsed.topic("rig.left").times,
+        us(&[0, 1, 2, 3].map(|i| taken(i) + 5 * SEC))
+    );
+}
+
+#[test]
+fn frames_sharing_one_publish_time_still_get_their_own_rows() {
+    let pool = pool_from(IMAGES);
+    let parsed = parse(mcap_file(|w| {
+        let ch = proto_channel(w, &pool, "/rig", "odd.names.v9.Grid");
+        for i in 0..3 {
+            let data = encode(&pool, "odd.names.v9.Grid", &grid(taken(i), &pixels(i)));
+            message(w, ch, taken(i) + LAG, 0, &data);
+        }
+        let meta = proto_channel(w, &pool, "/meta", "odd.names.v9.Info");
+        for i in 0..3 {
+            message(w, meta, taken(i) + LAG, 0, &info(1));
+        }
+    }));
+    assert_eq!(parsed.topic("rig").times, us(&[0, 1, 2].map(taken)));
+    assert_eq!(
+        parsed.topic("meta").times,
+        us(&[0, 1, 2].map(|i| taken(i) + LAG))
+    );
+}
+
+#[test]
+fn files_without_images_still_stream_batches_as_they_fill() {
+    let pool = pool_from(IMAGES);
+    let parsed = parse(mcap_file(|w| {
+        let a = proto_channel(w, &pool, "/a", "odd.names.v9.Info");
+        let b = proto_channel(w, &pool, "/b", "odd.names.v9.Info");
+        let (a_row, b_row) = (info(1), info(2));
+        for i in 0..9000 {
+            message(w, a, BOOT + i * MS, BOOT, &a_row);
+            message(w, b, BOOT + i * MS, BOOT, &b_row);
+        }
+    }));
+    let order: Vec<(&str, usize)> = parsed
+        .sink
+        .batches
+        .iter()
+        .map(|b| (b.topic(), b.rows()))
+        .collect();
+    assert_eq!(order[0], ("a", 8192));
+    assert_eq!(order[2], ("b", 8192));
+    assert!(images(&parsed).is_empty());
+}
+
+struct FailsAt(Cursor<Vec<u8>>, u64);
+
+impl Read for FailsAt {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.position() >= self.1 && self.0.position() < self.1 + 200_000 {
+            return Err(std::io::Error::other("disk gone"));
+        }
+        let room = self.1.saturating_sub(self.0.position()) as usize;
+        let len = if room == 0 {
+            buf.len()
+        } else {
+            buf.len().min(room)
+        };
+        self.0.read(&mut buf[..len])
+    }
+}
+
+impl std::io::Seek for FailsAt {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+#[test]
+fn a_failing_disk_keeps_the_rows_read_so_far() {
+    let file = write_mcap(mcap::WriteOptions::new().compression(None), |w| {
+        write_frames(w, 20_000)
+    });
+    let middle = file.len() as u64 / 2;
+    let mut sink = Collect::default();
+    let ctl = control(file.len());
+    let result = McapParser.parse(
+        Box::new(FailsAt(Cursor::new(file), middle)),
+        &mut sink,
+        &ctl,
+    );
+    assert!(result.is_err());
+    let rows: usize = sink.batches.iter().map(|b| b.rows()).sum();
+    assert!(rows >= 8192, "only {rows} rows were kept");
+    assert_eq!(
+        sink.batches[0].timestamps.value(0),
+        (taken(0) / 1000) as i64
+    );
+}
