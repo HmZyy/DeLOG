@@ -1,6 +1,7 @@
 use delog_core::snapshot::StoreSnapshot;
 
 use crate::scene3d::vehicle::VehicleConfig;
+use crate::ui::dialog::Confirm;
 use crate::ui::logging::{LogLevel, PendingLog, log};
 
 mod draft;
@@ -232,62 +233,52 @@ fn show_profile_delete_confirmation(ctx: &egui::Context, state: &mut VehicleDial
         return;
     };
 
-    let mut close_confirmation = false;
-
-    egui::Window::new("Delete profile?")
-        .collapsible(false)
-        .resizable(false)
-        .default_pos(ctx.content_rect().center())
-        .pivot(egui::Align2::CENTER_CENTER)
-        .show(ctx, |ui| {
-            ui.label(format!("Delete vehicle profile '{name}'?"));
-            ui.horizontal(|ui| {
-                if ui.button("Delete").clicked() {
-                    match profile_library() {
-                        Some(library) => match library.delete(&name) {
-                            Ok(()) => {
-                                for draft in &mut state.drafts {
-                                    if draft.selected_profile.as_deref() == Some(name.as_str()) {
-                                        draft.selected_profile = None;
-                                    }
-                                }
-                                if state.profile_editor_selected.as_deref() == Some(name.as_str()) {
-                                    state.profile_editor_selected = None;
-                                    state.profile_editor_name.clear();
-                                    state.profile_editor_draft = ProfileDraft::default();
-                                }
-                                refresh_profiles(state);
-                                log_profile(
-                                    state,
-                                    LogLevel::Info,
-                                    format!("deleted vehicle profile '{name}'"),
-                                );
-                            }
-                            Err(err) => {
-                                log_profile(
-                                    state,
-                                    LogLevel::Error,
-                                    format!("failed to delete vehicle profile '{name}': {err}"),
-                                );
-                            }
-                        },
-                        None => {
-                            log_profile(
-                                state,
-                                LogLevel::Warning,
-                                "vehicle profile config directory is unavailable",
-                            );
+    let decision = Confirm {
+        title: "Delete profile?",
+        message: &format!("Delete vehicle profile '{name}'?"),
+        confirm: "Delete",
+        cancel: "Cancel",
+    }
+    .show(ctx);
+    if decision == Some(true) {
+        match profile_library() {
+            Some(library) => match library.delete(&name) {
+                Ok(()) => {
+                    for draft in &mut state.drafts {
+                        if draft.selected_profile.as_deref() == Some(name.as_str()) {
+                            draft.selected_profile = None;
                         }
                     }
-                    close_confirmation = true;
+                    if state.profile_editor_selected.as_deref() == Some(name.as_str()) {
+                        state.profile_editor_selected = None;
+                        state.profile_editor_name.clear();
+                        state.profile_editor_draft = ProfileDraft::default();
+                    }
+                    refresh_profiles(state);
+                    log_profile(
+                        state,
+                        LogLevel::Info,
+                        format!("deleted vehicle profile '{name}'"),
+                    );
                 }
-                if ui.button("Cancel").clicked() {
-                    close_confirmation = true;
+                Err(err) => {
+                    log_profile(
+                        state,
+                        LogLevel::Error,
+                        format!("failed to delete vehicle profile '{name}': {err}"),
+                    );
                 }
-            });
-        });
-
-    if close_confirmation {
+            },
+            None => {
+                log_profile(
+                    state,
+                    LogLevel::Warning,
+                    "vehicle profile config directory is unavailable",
+                );
+            }
+        }
+    }
+    if decision.is_some() {
         state.pending_profile_delete = None;
     }
 }

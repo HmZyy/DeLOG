@@ -1,4 +1,5 @@
 use super::{CURRENT_VERSION, Release};
+use crate::ui::dialog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAction {
@@ -8,24 +9,26 @@ pub enum UpdateAction {
 }
 
 pub fn show(ctx: &egui::Context, release: &Release) -> Option<UpdateAction> {
-    let mut open = true;
     let mut action = None;
     egui::Window::new("Update available")
         .id(egui::Id::new("update-popup"))
-        .open(&mut open)
+        .title_bar(false)
+        .frame(dialog::frame(ctx))
         .collapsible(false)
         .resizable(false)
         .default_pos(ctx.content_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
         .show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::WIDE);
+            dialog::header(ui, "Update available", "");
             ui.strong(format!("DeLOG v{} is available", release.version));
-            ui.label(format!("You are running v{CURRENT_VERSION}."));
-            ui.add_space(ui.spacing().item_spacing.y);
+            dialog::text(ui, format!("You are running v{CURRENT_VERSION}."));
             ui.hyperlink_to("View release", &release.url);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Skip this version")
+            dialog::actions(ui, |ui| {
+                if dialog::primary(ui, true, "Remind me later").clicked() {
+                    action = Some(UpdateAction::RemindLater);
+                }
+                if dialog::secondary(ui, "Skip this version")
                     .on_hover_text(format!(
                         "Do not mention v{} again. A later version will still be offered.",
                         release.version
@@ -34,8 +37,7 @@ pub fn show(ctx: &egui::Context, release: &Release) -> Option<UpdateAction> {
                 {
                     action = Some(UpdateAction::SkipVersion);
                 }
-                if ui
-                    .button("Stop checking for updates")
+                if dialog::secondary(ui, "Stop checking for updates")
                     .on_hover_text(
                         "Never check for updates again. Re-enable it under Settings > General.",
                     )
@@ -46,9 +48,6 @@ pub fn show(ctx: &egui::Context, release: &Release) -> Option<UpdateAction> {
             });
         });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        return Some(UpdateAction::RemindLater);
-    }
-    if !open {
         return Some(UpdateAction::RemindLater);
     }
     action

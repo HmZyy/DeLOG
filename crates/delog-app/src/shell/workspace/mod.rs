@@ -28,6 +28,7 @@ use crate::scene3d::frame::SceneFrame;
 use crate::scene3d::trail::{self, TrailMode};
 use crate::scene3d::vehicle;
 use crate::ui::components;
+use crate::ui::dialog;
 
 pub type TileTree = egui_tiles::Tree<Pane>;
 
@@ -2260,27 +2261,26 @@ fn plot_rename_dialog(
     }
     let mut apply = false;
     let mut cancel = false;
-    let modal =
-        egui::Modal::new(egui::Id::new(("rename_trace", window.0, tile_id))).show(ctx, |ui| {
-            ui.set_width(240.0);
-            ui.label("Rename trace");
-            let Some(dialog) = pane.rename.as_mut() else {
-                return;
-            };
-            let edit = ui.add(egui::TextEdit::singleline(&mut dialog.text));
-            edit.request_focus();
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    let modal = dialog::modal(ctx, ("rename_trace", window.0, tile_id)).show(ctx, |ui| {
+        dialog::fixed_width(ui, dialog::NARROW);
+        dialog::header(ui, "Rename trace", "");
+        let Some(rename) = pane.rename.as_mut() else {
+            return;
+        };
+        let edit = dialog::field(ui, "Name", |ui| dialog::text_field(ui, &mut rename.text));
+        edit.request_focus();
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply = true;
+        }
+        dialog::actions(ui, |ui| {
+            if dialog::primary(ui, true, "Rename").clicked() {
                 apply = true;
             }
-            ui.horizontal(|ui| {
-                if ui.button("OK").clicked() {
-                    apply = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
+            if dialog::secondary(ui, "Cancel").clicked() {
+                cancel = true;
+            }
         });
+    });
     if modal.should_close() {
         cancel = true;
     }

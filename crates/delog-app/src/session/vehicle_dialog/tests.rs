@@ -210,7 +210,7 @@ fn profile_delete_uses_confirmation_window() {
 
     assert!(source.contains("pending_profile_delete"));
     assert!(source.contains("Delete profile?"));
-    assert!(source.contains(concat!("egui::Window", "::new(\"Delete ", "profile?\")")));
+    assert!(source.contains(concat!("Confirm ", "{")));
     assert!(!source.contains(concat!("ui.", "group(|ui|")));
     assert!(source.contains(".delete("));
 }

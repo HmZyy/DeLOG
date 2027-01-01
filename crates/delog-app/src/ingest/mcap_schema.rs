@@ -1,15 +1,23 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::ui::dialog;
 use delog_core::parse_ctl::ParseCtl;
 use delog_parsers::mcap::{
-    ImportedSchemas, SchemaAnswer, SchemaKind, SchemaProvider, SchemaRequest,
+    ImportedSchemas, SchemaAnswer, SchemaChannel, SchemaKind, SchemaProvider, SchemaRequest,
 };
 
+const OUTLINE: f32 = 2.0;
+const ENCODING_WIDTH: f32 = 84.0;
+const REMOVE_WIDTH: f32 = 42.0;
+const FILE_ROW: f32 = 28.0;
+const FILES_HEIGHT: f32 = FILE_ROW * 5.0;
+const CHANNEL_ROW: f32 = 36.0;
+const CHANNELS_HEIGHT: f32 = CHANNEL_ROW * 7.0;
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 pub struct PendingSchema {
@@ -79,6 +87,29 @@ fn matching_types(request: &SchemaRequest, schemas: &ImportedSchemas) -> BTreeMa
         .collect()
 }
 
+fn path_cell(ui: &mut egui::Ui, path: &Path, folder: bool, column: usize) -> bool {
+    let full = path.display().to_string();
+    let text = match column {
+        0 if folder => "Import folder".to_owned(),
+        0 => path
+            .file_name()
+            .map_or_else(|| full.clone(), |name| name.to_string_lossy().into_owned()),
+        1 if folder => full.clone(),
+        1 => path
+            .parent()
+            .map_or_else(String::new, |parent| parent.display().to_string()),
+        _ => return dialog::quiet_close(ui, "Remove").clicked(),
+    };
+    let color = if column == 0 {
+        dialog::body_color(ui)
+    } else {
+        dialog::hint_color(ui)
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate())
+        .on_hover_text(full);
+    false
+}
+
 enum Picked {
     Files(Vec<PathBuf>),
     ImportDir(PathBuf),
@@ -114,147 +145,196 @@ impl SchemaDialog {
             return;
         };
         let request = pending.request.clone();
-        let mut open = true;
         let mut load = false;
         let mut skip = false;
-        egui::Window::new("MCAP Schema")
-            .open(&mut open)
-            .collapsible(false)
-            .default_pos(ctx.content_rect().center())
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_width(520.0)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "{} has {} channel(s) without a usable schema.",
-                    request.file,
-                    request.channels.len()
-                ));
-                ui.weak("Choose .proto files, a compiled descriptor set or JSON Schema files, then a type for each channel.");
-                ui.add_space(6.0);
-                self.sources_ui(ui);
-                ui.separator();
-                self.channels_ui(ui, &request);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let ready = matches!(self.schemas, Schemas::Ready(_)) && !self.types.is_empty();
-                    load = ui
-                        .add_enabled(ready, egui::Button::new("Load Channels"))
-                        .clicked();
-                    skip = ui
-                        .button("Skip Channels")
-                        .on_hover_text("The rest of the file still loads")
-                        .clicked();
-                });
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let focused = ctx.memory(|memory| memory.focused().is_some());
+        let ready = matches!(self.schemas, Schemas::Ready(_)) && !self.types.is_empty();
+        dialog::modal(ctx, "mcap-schema").show(ctx, |ui| {
+            dialog::modal_width(ui);
+            dialog::header(ui, "MCAP Schema", &request.file);
+            self.files_ui(ui);
+            self.channels_ui(ui, &request);
+            ui.add_space(4.0);
+            self.status_ui(ui, request.channels.len());
+            dialog::actions(ui, |ui| {
+                load = dialog::primary(ui, ready, "Load")
+                    .on_disabled_hover_text("Choose a type for at least one channel first")
+                    .clicked();
+                skip = dialog::secondary(ui, "Skip")
+                    .on_hover_text("Load the file without these channels")
+                    .clicked();
             });
+        });
+        let enter = ctx.input(|input| input.key_pressed(egui::Key::Enter));
+        load |= enter && ready && !focused && !popup_open;
         if load {
             self.accept();
-        } else if skip || !open {
+        } else if skip || (!popup_open && dialog::escape_pressed(ctx)) {
             self.skip();
         }
     }
 
-    fn sources_ui(&mut self, ui: &mut egui::Ui) {
+    fn files_ui(&mut self, ui: &mut egui::Ui) {
         let picking = self.picker.is_some();
+        let mut picked = None;
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!picking, egui::Button::new("Add Schema Files..."))
-                .clicked()
-            {
-                self.pick(ui.ctx(), false);
-            }
-            if ui
-                .add_enabled(!picking, egui::Button::new("Add Import Folder..."))
-                .clicked()
-            {
-                self.pick(ui.ctx(), true);
-            }
-            if matches!(self.schemas, Schemas::Loading(_)) {
-                ui.spinner();
-            }
-        });
-        let mut removed = false;
-        for (paths, label) in [(&mut self.files, "File"), (&mut self.import_dirs, "Import")] {
-            let mut remove = None;
-            for (index, path) in paths.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if crate::ui::components::icon_button(
-                        ui,
-                        crate::ui::icons::trash(),
-                        "Remove",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        remove = Some(index);
+            ui.label("Add the schema files for these channels.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (label, folder) in [("Add Import Folder...", true), ("Add Files...", false)] {
+                    if ui.add_enabled(!picking, egui::Button::new(label)).clicked() {
+                        picked = Some(folder);
                     }
-                    ui.weak(label);
-                    ui.add(egui::Label::new(path.display().to_string()).truncate());
+                }
+            });
+        });
+        if let Some(folder) = picked {
+            self.pick(ui.ctx(), folder);
+        }
+        if self.files.is_empty() && self.import_dirs.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        let width = ui.available_width() - OUTLINE;
+        let widths = [width * 0.3, width * 0.7 - REMOVE_WIDTH, REMOVE_WIDTH];
+        let mut removed = None;
+        dialog::outlined(ui, |ui| {
+            dialog::table_header(ui, &widths, &["Schema file", "Location", ""]);
+            egui::ScrollArea::vertical()
+                .id_salt("mcap_schema_files")
+                .max_height(FILES_HEIGHT)
+                .show(ui, |ui| {
+                    let files = self.files.iter().map(|path| (path, false));
+                    let folders = self.import_dirs.iter().map(|path| (path, true));
+                    for (index, (path, folder)) in files.chain(folders).enumerate() {
+                        ui.push_id(index, |ui| {
+                            dialog::table_row(ui, FILE_ROW, &widths, |ui, column| {
+                                if path_cell(ui, path, folder, column) {
+                                    removed = Some(index);
+                                }
+                            });
+                        });
+                    }
                 });
-            }
-            if let Some(index) = remove {
-                paths.remove(index);
-                removed = true;
-            }
-        }
-        if removed {
+        });
+        ui.add_space(4.0);
+        if let Some(index) = removed {
+            match index.checked_sub(self.files.len()) {
+                Some(folder) => self.import_dirs.remove(folder),
+                None => self.files.remove(index),
+            };
             self.reload(ui.ctx());
-        }
-        if let Schemas::Failed(error) = &self.schemas {
-            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
     fn channels_ui(&mut self, ui: &mut egui::Ui, request: &SchemaRequest) {
-        egui::ScrollArea::vertical()
-            .max_height(260.0)
-            .show(ui, |ui| {
-                egui::Grid::new("mcap_schema_channels")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        for channel in &request.channels {
-                            let names = match &self.schemas {
-                                Schemas::Ready(schemas) => schemas.names(channel.kind),
-                                _ => &[],
-                            };
-                            let named = if channel.schema_name.is_empty() {
-                                "no type name".to_owned()
-                            } else {
-                                format!("type {}", channel.schema_name)
-                            };
-                            let kind = match channel.kind {
-                                SchemaKind::Protobuf => "protobuf",
-                                SchemaKind::Json => "JSON",
-                            };
-                            ui.label(format!("{} ({kind})", channel.topic))
-                                .on_hover_text(format!("{named}; {}", channel.reason));
-                            let chosen = self.types.get(&channel.id).cloned();
-                            let mut next = chosen.clone();
-                            ui.add_enabled_ui(!names.is_empty(), |ui| {
-                                egui::ComboBox::from_id_salt(("mcap_schema_type", channel.id))
-                                    .width(300.0)
-                                    .selected_text(chosen.as_deref().unwrap_or("Skip"))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut next, None, "Skip");
-                                        for name in names {
-                                            ui.selectable_value(
-                                                &mut next,
-                                                Some(name.clone()),
-                                                name,
-                                            );
-                                        }
-                                    });
+        ui.add_space(4.0);
+        let free = ui.available_width() - OUTLINE - ENCODING_WIDTH;
+        let widths = [free * 0.29, ENCODING_WIDTH, free * 0.31, free * 0.4];
+        dialog::outlined(ui, |ui| {
+            dialog::table_header(ui, &widths, &["Channel", "Encoding", "Schema name", "Type"]);
+            egui::ScrollArea::vertical()
+                .id_salt("mcap_schema_channels")
+                .max_height(CHANNELS_HEIGHT)
+                .show(ui, |ui| {
+                    for channel in &request.channels {
+                        ui.push_id(channel.id, |ui| {
+                            dialog::table_row(ui, CHANNEL_ROW, &widths, |ui, column| {
+                                self.channel_cell(ui, channel, column);
                             });
-                            if next != chosen {
-                                match next {
-                                    Some(name) => self.types.insert(channel.id, name),
-                                    None => self.types.remove(&channel.id),
-                                };
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
+                        });
+                    }
+                });
+        });
+    }
+
+    fn channel_cell(&mut self, ui: &mut egui::Ui, channel: &SchemaChannel, column: usize) {
+        if column == 3 {
+            self.type_combo(ui, channel);
+            return;
+        }
+        let text = match (column, channel.kind) {
+            (0, _) => channel.topic.as_str(),
+            (1, SchemaKind::Protobuf) => "protobuf",
+            (1, SchemaKind::Json) => "JSON",
+            _ if channel.schema_name.is_empty() => "-",
+            _ => channel.schema_name.as_str(),
+        };
+        let color = if column == 0 {
+            dialog::body_color(ui)
+        } else {
+            dialog::hint_color(ui)
+        };
+        ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate())
+            .on_hover_text(&channel.reason);
+    }
+
+    fn type_combo(&mut self, ui: &mut egui::Ui, channel: &SchemaChannel) {
+        let names = match &self.schemas {
+            Schemas::Ready(schemas) => schemas.names(channel.kind),
+            _ => &[],
+        };
+        let none = match channel.kind {
+            _ if !names.is_empty() => "Skip",
+            SchemaKind::Protobuf => "Needs a protobuf schema",
+            SchemaKind::Json => "Needs a JSON Schema",
+        };
+        let chosen = self.types.get(&channel.id).cloned();
+        let mut next = chosen.clone();
+        ui.add_enabled_ui(!names.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt("mcap_schema_type")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(chosen.as_deref().unwrap_or(none))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next, None, "Skip");
+                    for name in names {
+                        ui.selectable_value(&mut next, Some(name.clone()), name);
+                    }
+                });
+        });
+        if next != chosen {
+            match next {
+                Some(name) => self.types.insert(channel.id, name),
+                None => self.types.remove(&channel.id),
+            };
+        }
+    }
+
+    fn status_ui(&self, ui: &mut egui::Ui, total: usize) {
+        let chosen = self.types.len();
+        match &self.schemas {
+            Schemas::Loading(_) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.4));
+                    dialog::hint(ui, "Reading the schema files...");
+                });
+            }
+            Schemas::Failed(error) => {
+                egui::ScrollArea::vertical()
+                    .id_salt("mcap_schema_error")
+                    .max_height(120.0)
+                    .show(ui, |ui| dialog::notice(ui, dialog::Tone::Error, error));
+            }
+            Schemas::None => dialog::notice(
+                ui,
+                dialog::Tone::Hint,
+                "Use .proto files or a compiled descriptor set for protobuf, and JSON Schema files for JSON.",
+            ),
+            Schemas::Ready(_) if chosen == 0 => dialog::notice(
+                ui,
+                dialog::Tone::Warn,
+                "No channel has a type yet. Choose one, or add the missing schema file.",
+            ),
+            Schemas::Ready(_) if chosen == total => {
+                dialog::notice(ui, dialog::Tone::Ok, "Every channel has a type");
+            }
+            Schemas::Ready(_) => dialog::notice(
+                ui,
+                dialog::Tone::Ok,
+                &format!("{chosen} of {total} channels have a type, the rest are skipped"),
+            ),
+        }
     }
 
     fn pick(&mut self, ctx: &egui::Context, folder: bool) {
@@ -407,12 +487,10 @@ impl SchemaDialog {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::thread::JoinHandle;
 
     use delog_core::identity::SourceId;
     use delog_core::parse_ctl::CancelToken;
-    use delog_parsers::mcap::SchemaChannel;
 
     use super::*;
 
@@ -501,6 +579,34 @@ mod tests {
         assert_eq!(answer.types, BTreeMap::from([(0, "p.A".to_owned())]));
         assert_eq!(answer.schemas.protobuf_names(), ["p.A", "p.B"]);
         assert!(asked.dialog.queue.is_empty());
+    }
+
+    #[test]
+    fn enter_loads_only_once_a_type_is_chosen() {
+        fn press(dialog: &mut SchemaDialog, key: egui::Key) {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = egui::Context::default().run_ui(input, |ui| dialog.ui(ui.ctx()));
+        }
+        let (_dir, path) = proto(PROTO);
+        let mut asked = ask(&[".p.A"]);
+        press(&mut asked.dialog, egui::Key::Enter);
+        assert_eq!(asked.dialog.queue.len(), 1);
+        load(&mut asked.dialog, &path);
+        press(&mut asked.dialog, egui::Key::Enter);
+        assert!(asked.dialog.queue.is_empty());
+        assert!(asked.worker.join().unwrap().is_some());
+
+        let mut asked = ask(&[".p.A"]);
+        press(&mut asked.dialog, egui::Key::Escape);
+        assert!(asked.dialog.queue.is_empty());
+        assert!(asked.worker.join().unwrap().is_none());
     }
 
     #[test]

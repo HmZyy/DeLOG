@@ -1,3 +1,4 @@
+use crate::ui::dialog;
 use egui_extras::{Column, TableBuilder};
 
 use delog_core::analysis::{TransitionsError, field_value_transitions};
@@ -88,15 +89,17 @@ pub fn generate_markers_window(
     let mut generated: Option<Vec<MarkerSpec>> = None;
     egui::Window::new(format!("Generate markers - {}", d.title))
         .id(egui::Id::new(("generate_markers", d.field.0)))
-        .open(&mut open)
+        .title_bar(false)
+        .frame(dialog::frame(ctx))
         .collapsible(false)
         .default_pos(ctx.content_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
         .resizable(true)
         .default_width(560.0)
         .show(ctx, |ui| {
+            dialog::header(ui, "Generate markers", &d.title);
             if let Some(err) = &d.error {
-                ui.label(err);
+                dialog::notice(ui, dialog::Tone::Error, err);
                 return;
             }
             let total: usize = d
@@ -107,7 +110,7 @@ pub fn generate_markers_window(
                 .sum();
 
             if d.rows.is_empty() {
-                ui.weak("No repeated values to turn into markers.");
+                dialog::hint(ui, "No repeated values to turn into markers.");
                 return;
             }
             let body_font = egui::TextStyle::Body.resolve(ui.style());
@@ -179,15 +182,8 @@ pub fn generate_markers_window(
                     });
                 });
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        total > 0,
-                        egui::Button::new(format!("Generate {total} markers")),
-                    )
-                    .clicked()
-                {
+            dialog::actions(ui, |ui| {
+                if dialog::primary(ui, total > 0, format!("Generate {total} markers")).clicked() {
                     let mut specs = Vec::with_capacity(total);
                     for row in d.rows.iter().filter(|r| r.include) {
                         for &t in &row.transitions {
@@ -196,7 +192,10 @@ pub fn generate_markers_window(
                     }
                     generated = Some(specs);
                 }
-                ui.weak(format!("{} value(s)", d.rows.len()));
+                if dialog::secondary(ui, "Cancel").clicked() {
+                    open = false;
+                }
+                dialog::hint(ui, format!("{} value(s)", d.rows.len()));
             });
         });
 
