@@ -1,6 +1,7 @@
 pub(crate) mod config;
 pub(crate) mod dataflow;
 pub(crate) mod export;
+pub(crate) mod imaging;
 pub(crate) mod ingest;
 pub(crate) mod map;
 pub(crate) mod plotting;

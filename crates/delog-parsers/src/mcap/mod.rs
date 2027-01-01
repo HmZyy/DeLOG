@@ -21,16 +21,19 @@
 //! ROS 2 and other encodings are reported and skipped. A warning is emitted if
 //! a file yields no topics because every channel was skipped.
 
+mod frame_reader;
 mod frame_rows;
 mod images;
 mod json;
 mod json_topic;
 mod protobuf;
 mod records;
+mod report;
 mod ros2;
 mod scan;
 mod schema_request;
 
+pub use frame_reader::{FrameError, MAX_FRAME_BYTES, read_frame};
 pub use schema_request::{
     ImportedSchemas, SchemaAnswer, SchemaChannel, SchemaKind, SchemaLoadError, SchemaProvider,
     SchemaRequest,
@@ -43,7 +46,7 @@ use std::sync::Arc;
 use arrow::array::Int64Builder;
 use arrow::datatypes::DataType;
 use delog_core::diagnostics::Diag;
-use delog_core::identity::{SourceId, SourceMetadata, SourceParam};
+use delog_core::identity::{SourceId, SourceParam};
 use delog_core::images::ImageTopic;
 use delog_core::ingest::{IngestSink, ParseSummary, ParsedBatch};
 use delog_core::parse_ctl::ParseCtl;
@@ -70,8 +73,6 @@ const BATCH_ROWS: usize = 8192;
 
 /// First, then every Nth, occurrence of a repeating problem is diagnosed.
 const DIAG_INTERVAL: u64 = 1024;
-
-const UNIX_2000_NS: u64 = 946_684_800_000_000_000;
 
 #[derive(Debug, Default)]
 pub struct McapParser;
@@ -666,51 +667,6 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn note_stream_error(&mut self, error: &mcap::McapError) {
-        self.stream_errors += 1;
-        if self.stream_errors == 1 || self.stream_errors.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-stream",
-                format!("skipped {} bad message(s): {error}", self.stream_errors),
-            ));
-        }
-    }
-
-    fn note_unknown_channel(&mut self, channel_id: u16) {
-        if self.unknown_channels.insert(channel_id) {
-            self.diag(Diag::warning(
-                "mcap-unknown-channel",
-                format!("message on unknown channel {channel_id}; skipped"),
-            ));
-        }
-    }
-
-    fn note_bad_json(&mut self) {
-        self.bad_json += 1;
-        if self.bad_json == 1 || self.bad_json.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-bad-payload",
-                format!(
-                    "skipped {} payload(s) that were not JSON objects",
-                    self.bad_json
-                ),
-            ));
-        }
-    }
-
-    fn note_drift(&mut self) {
-        self.drift += 1;
-        if self.drift == 1 || self.drift.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-type-drift",
-                format!(
-                    "{} field value(s) did not match the channel schema",
-                    self.drift
-                ),
-            ));
-        }
-    }
-
     /// Flush partial batches.
     fn finish(&mut self) {
         let source = self.source;
@@ -745,41 +701,6 @@ impl<'a> Decoder<'a> {
         self.images = images;
     }
 
-    fn diag(&mut self, diag: Diag) {
-        self.diagnostics += 1;
-        self.sink.diagnostic(diag.with_source(self.source));
-    }
-
-    fn summary(&self) -> ParseSummary {
-        let mut params = self.source_params.clone();
-        if !self.scan.is_json_only() {
-            let mut add = |name: &str, value: String| {
-                params.push(SourceParam {
-                    name: name.to_owned(),
-                    ty: "string".to_owned(),
-                    value,
-                    default: None,
-                });
-            };
-            add("mcap.channels", self.scan.describe());
-            if let Some(first) = self.first_log_ns {
-                add("mcap.time_base", time_base(first));
-            }
-        }
-        params.sort_by(|a, b| a.name.cmp(&b.name));
-        ParseSummary {
-            topic_count: self.emitted_topics.len() as u64 + self.protobuf_topics,
-            row_count: self.row_count,
-            time_range: self.time_range,
-            diagnostics: self.diagnostics,
-            source_meta: SourceMetadata {
-                params,
-                auto_markers: Vec::new(),
-                images: self.images.clone(),
-            },
-        }
-    }
-
     fn child_name(&mut self, base: &str) -> String {
         let taken = |name: &str| {
             self.scan
@@ -811,14 +732,6 @@ impl<'a> Decoder<'a> {
             }
             n += 1;
         }
-    }
-}
-
-fn time_base(first_log_ns: u64) -> String {
-    if first_log_ns >= UNIX_2000_NS {
-        "Unix time".to_owned()
-    } else {
-        "not Unix time (for example, time since boot)".to_owned()
     }
 }
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 const LAYER_RANKS: &[(&str, u32)] = &[
     ("ui", 0),
     ("scene3d", 0),
+    ("imaging", 1),
     ("map", 1),
     ("update", 1),
     ("config", 2),

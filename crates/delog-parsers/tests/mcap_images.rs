@@ -3,7 +3,10 @@ mod support;
 use std::io::{Cursor, Read};
 
 use delog_core::images::{FrameFormat, FrameRef, ImageTopic};
-use delog_parsers::mcap::{ImportedSchemas, SchemaAnswer, SchemaProvider, SchemaRequest};
+use delog_parsers::mcap::{
+    FrameError, ImportedSchemas, MAX_FRAME_BYTES, SchemaAnswer, SchemaProvider, SchemaRequest,
+    read_frame,
+};
 use delog_parsers::{LogParser, McapParser};
 use support::*;
 
@@ -174,6 +177,8 @@ fn every_container_layout_records_where_the_pixels_are() {
         for (i, frame) in topic.frames.iter().enumerate() {
             assert_eq!(frame.time_us, (taken(i) / 1000) as i64, "{name}");
             assert_eq!(stored(&file, frame), pixels(i), "{name} frame {i}");
+            let read = read_frame(&mut Cursor::new(&file[..]), frame);
+            assert_eq!(read, Ok(pixels(i)), "{name} frame {i}");
             assert_eq!(frame.chunk_start.is_none(), name == "no chunks");
         }
     }
@@ -453,4 +458,48 @@ fn a_failing_disk_keeps_the_rows_read_so_far() {
         sink.batches[0].timestamps.value(0),
         (taken(0) / 1000) as i64
     );
+}
+
+#[test]
+fn bad_frame_locations_are_damaged_not_fatal() {
+    use mcap::Compression::{Lz4, Zstd};
+    for compression in [Some(Zstd), Some(Lz4), None] {
+        let options = mcap::WriteOptions::new().compression(compression);
+        let file = write_mcap(options, |w| write_frames(w, 30));
+        let good = images(&parse(file.clone()))[0].frames[20];
+        let damaged = |file: &[u8], frame: FrameRef| {
+            let error = read_frame(&mut Cursor::new(file), &frame).unwrap_err();
+            assert!(matches!(error, FrameError::Damaged(_)), "{error:?}");
+        };
+        let start = good.chunk_start.unwrap();
+        damaged(&file[..start as usize + 60], good);
+        for (chunk_start, offset) in [
+            (Some(start + 1), good.offset),
+            (Some(u64::MAX), good.offset),
+            (Some(start), u64::MAX),
+            (Some(start), u64::MAX - 3),
+            (None, u64::MAX),
+            (None, file.len() as u64 - 3),
+        ] {
+            damaged(
+                &file,
+                FrameRef {
+                    chunk_start,
+                    offset,
+                    ..good
+                },
+            );
+        }
+        if compression.is_some() {
+            let mut corrupt = file.clone();
+            corrupt[start as usize + 60..][..40].fill(0xff);
+            damaged(&corrupt, good);
+        }
+        let huge = FrameRef {
+            len: MAX_FRAME_BYTES + 1,
+            ..good
+        };
+        let error = read_frame(&mut Cursor::new(&file[..]), &huge).unwrap_err();
+        assert!(matches!(error, FrameError::TooLarge(_)));
+    }
 }
