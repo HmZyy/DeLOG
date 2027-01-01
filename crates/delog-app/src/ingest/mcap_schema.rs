@@ -135,6 +135,10 @@ pub struct SchemaDialog {
 }
 
 impl SchemaDialog {
+    pub fn is_open(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     pub fn push(&mut self, pending: PendingSchema) {
         self.queue.push_back(pending);
     }

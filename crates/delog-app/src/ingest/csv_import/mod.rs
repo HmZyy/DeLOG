@@ -44,10 +44,24 @@ impl CsvImportDraft {
 
     pub fn set_delimiter(&mut self, delimiter: u8) {
         self.preview = self.preview.with_delimiter(delimiter);
-        if let Some(CsvTimeChoice::Column(index)) = self.choice
-            && index >= self.preview.header.len()
-        {
+        if self.choice != Some(CsvTimeChoice::RowNumber) {
             self.choice = None;
+            self.suggest();
+        }
+    }
+
+    pub fn pick_column(&mut self, index: usize) {
+        let choice = Some(CsvTimeChoice::Column(index));
+        if self.choice != choice {
+            self.choice = choice;
+            self.unit = self.preview.unit_for(index);
+        }
+    }
+
+    fn suggest(&mut self) {
+        if let Some((index, unit)) = self.preview.suggested_time() {
+            self.choice = Some(CsvTimeChoice::Column(index));
+            self.unit = unit;
         }
     }
 }
@@ -230,9 +244,8 @@ impl CsvImportQueue {
         {
             draft.choice = Some(remembered.choice);
             draft.unit = remembered.unit;
-        } else if let Some((index, unit)) = draft.preview.suggested_time() {
-            draft.choice = Some(CsvTimeChoice::Column(index));
-            draft.unit = unit;
+        } else {
+            draft.suggest();
         }
     }
 

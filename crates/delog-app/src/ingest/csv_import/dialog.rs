@@ -16,6 +16,7 @@ const UNITS: [(CsvTimeUnit, &str); 4] = [
     (CsvTimeUnit::Nanoseconds, "ns"),
 ];
 const EPOCH_FLOOR_US: i64 = 100_000_000_000_000;
+const UNIT_QUESTION: &str = " - is the unit right?";
 const SLOW_INTERVAL_US: f64 = 3_600_000_000.0;
 const FAST_RATE_HZ: f64 = 100_000.0;
 const MIN_COLUMN_WIDTH: f32 = 72.0;
@@ -64,6 +65,36 @@ impl TimeHints {
 }
 
 pub fn time_check(
+    samples: &[String],
+    choice: CsvTimeChoice,
+    unit: CsvTimeUnit,
+    hints: TimeHints,
+) -> TimeCheck {
+    let check = sample_check(samples, choice, unit, hints);
+    match hints.declared_unit {
+        Some(declared) if declared != unit && check.tone != CheckTone::Bad => {
+            let text = check
+                .text
+                .strip_suffix(UNIT_QUESTION)
+                .unwrap_or(&check.text);
+            let name = unit_name(declared);
+            TimeCheck::new(
+                CheckTone::Warn,
+                format!("{text} - the column name says {name}"),
+            )
+        }
+        _ => check,
+    }
+}
+
+fn unit_name(unit: CsvTimeUnit) -> &'static str {
+    UNITS
+        .iter()
+        .find(|(candidate, _)| *candidate == unit)
+        .map_or("", |(_, name)| name)
+}
+
+fn sample_check(
     samples: &[String],
     choice: CsvTimeChoice,
     unit: CsvTimeUnit,
@@ -136,7 +167,7 @@ pub fn time_check(
             format!("{text} - finer than the 1 µs time resolution, so some samples share a time"),
         )
     } else if !confirmed && (interval >= SLOW_INTERVAL_US || rate > FAST_RATE_HZ) {
-        TimeCheck::new(CheckTone::Warn, format!("{text} - is the unit right?"))
+        TimeCheck::new(CheckTone::Warn, format!("{text}{UNIT_QUESTION}"))
     } else {
         TimeCheck::new(CheckTone::Ok, text)
     }
@@ -236,14 +267,15 @@ pub fn show(queue: &mut CsvImportQueue, ctx: &egui::Context) -> Option<CsvImport
     }
 }
 
-fn draft_check(draft: &CsvImportDraft) -> Option<TimeCheck> {
+pub(super) fn draft_check(draft: &CsvImportDraft) -> Option<TimeCheck> {
     let choice = draft.choice?;
     let samples: Vec<String> = match choice {
         CsvTimeChoice::Column(index) => draft
             .preview
             .rows
             .iter()
-            .filter_map(|row| row.get(index).cloned())
+            .filter_map(|row| row.get(index))
+            .map(|cell| draft.preview.number_text(cell))
             .collect(),
         CsvTimeChoice::RowNumber => Vec::new(),
     };
@@ -615,7 +647,7 @@ fn preview_column(
         response
     };
     if response.clicked() {
-        draft.choice = Some(CsvTimeChoice::Column(index));
+        draft.pick_column(index);
     }
     selected.then_some(id)
 }

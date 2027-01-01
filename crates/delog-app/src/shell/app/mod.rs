@@ -3800,8 +3800,11 @@ impl eframe::App for DelogApp {
         while let Some(pending) = self.session.take_schema_request() {
             self.schema_dialog.push(pending);
         }
+        let schema_open = self.schema_dialog.is_open();
         self.schema_dialog.ui(ui.ctx());
-        if let Some(event) = crate::ingest::csv_import::show(&mut self.csv_import, ui.ctx()) {
+        if !schema_open
+            && let Some(event) = crate::ingest::csv_import::show(&mut self.csv_import, ui.ctx())
+        {
             self.handle_csv_import_event(event);
         }
         crate::ui::message_popup::show_all(&mut self.message_popups, ui.ctx());

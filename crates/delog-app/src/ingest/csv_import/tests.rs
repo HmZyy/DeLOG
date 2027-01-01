@@ -191,6 +191,33 @@ fn changing_the_delimiter_clears_an_out_of_range_column() {
 }
 
 #[test]
+fn picking_a_column_takes_the_unit_from_its_name() {
+    let mut queue = queue_with(&[("a", b"roll,elapsed_ms,x\n1,5,1714564803250\n")]);
+    let draft = queue.current_mut().unwrap();
+    draft.pick_column(1);
+    assert_eq!(draft.choice, Some(CsvTimeChoice::Column(1)));
+    assert_eq!(draft.unit, CsvTimeUnit::Milliseconds);
+    draft.unit = CsvTimeUnit::Microseconds;
+    draft.pick_column(1);
+    assert_eq!(draft.unit, CsvTimeUnit::Microseconds, "a manual unit stays");
+    draft.pick_column(0);
+    assert_eq!(draft.unit, CsvTimeUnit::Seconds);
+}
+
+#[test]
+fn changing_the_delimiter_looks_for_the_time_column_again() {
+    let mut queue = queue_with(&[("a", b"time_ms;a\n1;2\n")]);
+    let draft = queue.current_mut().unwrap();
+    draft.set_delimiter(b',');
+    draft.set_delimiter(b';');
+    assert_eq!(draft.choice, Some(CsvTimeChoice::Column(0)));
+    assert_eq!(draft.unit, CsvTimeUnit::Milliseconds);
+    draft.choice = Some(CsvTimeChoice::RowNumber);
+    draft.set_delimiter(b',');
+    assert_eq!(draft.choice, Some(CsvTimeChoice::RowNumber));
+}
+
+#[test]
 fn a_new_batch_after_the_queue_drains_restarts_the_count() {
     let mut queue = queue_with(&[("a", b"t,x\n1,2\n")]);
     queue.skip();
@@ -363,6 +390,32 @@ mod dialog {
         let check = hinted(&["0.000000", "0.000002", "0.000004"], None);
         assert_eq!(check.tone, CheckTone::Ok);
         assert_eq!(check.text, "Every 2 µs · 500 kHz · 3 rows span 4 µs");
+    }
+
+    #[test]
+    fn a_unit_that_contradicts_the_header_is_flagged() {
+        let check = time_check(
+            &cells(&["0", "1000", "2000"]),
+            CsvTimeChoice::Column(0),
+            CsvTimeUnit::Seconds,
+            TimeHints {
+                declared_unit: Some(CsvTimeUnit::Microseconds),
+                interval: None,
+            },
+        );
+        assert_eq!(check.tone, CheckTone::Warn);
+        assert!(
+            check.text.ends_with(" - the column name says µs"),
+            "{}",
+            check.text
+        );
+    }
+
+    #[test]
+    fn decimal_commas_are_read_in_the_time_check() {
+        let mut queue = queue_with(&[("a", b"time;x\n0,5;1\n1,0;2\n")]);
+        let check = crate::ingest::csv_import::dialog::draft_check(queue.current_mut().unwrap());
+        assert!(check.unwrap().text.starts_with("Every 500 ms"));
     }
 
     #[test]
