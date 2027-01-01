@@ -21,6 +21,7 @@
 //! ROS 2 and other encodings are reported and skipped. A warning is emitted if
 //! a file yields no topics because every channel was skipped.
 
+mod images;
 mod json;
 mod json_topic;
 mod protobuf;
@@ -42,6 +43,7 @@ use arrow::array::Int64Builder;
 use arrow::datatypes::DataType;
 use delog_core::diagnostics::Diag;
 use delog_core::identity::{SourceId, SourceMetadata, SourceParam};
+use delog_core::images::ImageTopic;
 use delog_core::ingest::{IngestSink, ParseSummary, ParsedBatch};
 use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
@@ -50,6 +52,7 @@ use mcap::records::Record;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
+use self::images::RecordPosition;
 use self::json::Scalar;
 use self::json_topic::{AppendOutcome, Col, EventTopic, NumericTopic, dtype_of};
 use self::protobuf::{MessageTime, ProtobufChannel};
@@ -162,6 +165,7 @@ struct Decoder<'a> {
     first_log_ns: Option<u64>,
     protobuf_topics: u64,
     answer: Option<SchemaAnswer>,
+    images: Vec<ImageTopic>,
 }
 
 impl<'a> Decoder<'a> {
@@ -189,6 +193,7 @@ impl<'a> Decoder<'a> {
             first_log_ns: None,
             protobuf_topics: 0,
             answer: None,
+            images: Vec::new(),
         }
     }
 
@@ -225,19 +230,21 @@ impl<'a> Decoder<'a> {
                     (bytes_read as f32 / self.total_bytes as f32).min(1.0),
                 );
             }
-            let Some(next) = reader.next() else {
+            let Some(next) = reader.next_at() else {
                 break;
             };
             if self.ctl.cancelled_at(index) {
                 return self.cancelled();
             }
             let parsed = match next {
-                Ok((opcode, data)) => records::parse(opcode, data),
+                Ok((opcode, position, data)) => {
+                    records::parse(opcode, data).map(|record| (record, position))
+                }
                 Err(ReadError::Io(error)) => return Err(ParseError::Io(error)),
                 Err(ReadError::Format(error)) => Err(error),
             };
             match parsed {
-                Ok(record) => self.handle_record(record, &mut index),
+                Ok((record, position)) => self.handle_record(record, position, &mut index),
                 Err(error) => {
                     self.note_stream_error(&error);
                     break;
@@ -286,7 +293,7 @@ impl<'a> Decoder<'a> {
         Err(ParseError::Cancelled)
     }
 
-    fn handle_record(&mut self, record: Record<'_>, index: &mut u64) {
+    fn handle_record(&mut self, record: Record<'_>, position: RecordPosition, index: &mut u64) {
         match record {
             Record::Schema { header, data } => {
                 self.schemas.insert(
@@ -313,7 +320,7 @@ impl<'a> Decoder<'a> {
                     log_ns: header.log_time,
                     publish_ns: header.publish_time,
                 };
-                self.ingest_message(header.channel_id, time, &data);
+                self.ingest_message(header.channel_id, time, position, &data);
                 *index += 1;
             }
             Record::Metadata(meta) => {
@@ -333,7 +340,13 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn ingest_message(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+    fn ingest_message(
+        &mut self,
+        channel_id: u16,
+        time: MessageTime,
+        position: RecordPosition,
+        data: &[u8],
+    ) {
         let log_time = time.log_ns;
         self.first_log_ns = Some(self.first_log_ns.map_or(log_time, |t| t.min(log_time)));
         if !self.plans.contains_key(&channel_id) {
@@ -370,7 +383,7 @@ impl<'a> Decoder<'a> {
         match kind {
             Kind::Numeric => self.ingest_numeric(channel_id, ts_us, data),
             Kind::Event => self.ingest_event(channel_id, ts_us),
-            Kind::Protobuf => self.ingest_protobuf(channel_id, time, data),
+            Kind::Protobuf => self.ingest_protobuf(channel_id, time, position, data),
             Kind::Skipped => {}
         }
     }
@@ -531,10 +544,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn ingest_protobuf(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+    fn ingest_protobuf(
+        &mut self,
+        channel_id: u16,
+        time: MessageTime,
+        position: RecordPosition,
+        data: &[u8],
+    ) {
         let source = self.source;
         if let Some(ChannelPlan::Protobuf(channel)) = self.plans.get_mut(&channel_id) {
-            let output = channel.append(time, data, source);
+            let output = channel.append(time, position, data, source);
             self.submit_output(output);
         }
     }
@@ -664,7 +683,9 @@ impl<'a> Decoder<'a> {
                     self.plans.insert(id, ChannelPlan::Skipped)
             {
                 self.protobuf_topics += channel.topics();
-                let output = channel.finish(source);
+                let mut output = channel.finish(source);
+                self.images
+                    .extend(output.images.take().map(|found| found.images));
                 self.submit_output(output);
                 continue;
             }
@@ -711,7 +732,7 @@ impl<'a> Decoder<'a> {
             source_meta: SourceMetadata {
                 params,
                 auto_markers: Vec::new(),
-                images: Vec::new(),
+                images: self.images.clone(),
             },
         }
     }

@@ -7,6 +7,8 @@ use mcap::{MAGIC, McapError};
 
 use crate::parser::ReadSeek;
 
+use super::images::RecordPosition;
+
 const MIN_RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const PREFIX: u64 = 9;
 const BUFFER: usize = 64 * 1024;
@@ -94,6 +96,8 @@ enum Source<'a> {
     Chunk {
         chunk: Chunk<'a>,
         content_left: u64,
+        content: u64,
+        start: u64,
         padding: u64,
     },
     Ended,
@@ -105,6 +109,8 @@ pub struct Records<'a> {
     limit: u64,
     expect_magic: bool,
     after_footer: bool,
+    file_at: u64,
+    position: RecordPosition,
     buf: Vec<u8>,
 }
 
@@ -126,6 +132,11 @@ impl<'a> Records<'a> {
             limit: file_len.max(MIN_RECORD_LIMIT),
             expect_magic: offset == 0,
             after_footer: false,
+            file_at: offset,
+            position: RecordPosition {
+                chunk_start: None,
+                offset,
+            },
             buf: Vec::new(),
         })
     }
@@ -135,8 +146,13 @@ impl<'a> Records<'a> {
     }
 
     pub fn next(&mut self) -> Option<Result<(u8, &[u8]), ReadError>> {
+        self.next_at()
+            .map(|next| next.map(|(opcode, _, data)| (opcode, data)))
+    }
+
+    pub fn next_at(&mut self) -> Option<Result<(u8, RecordPosition, &[u8]), ReadError>> {
         match self.advance() {
-            Ok(Some(opcode)) => Some(Ok((opcode, &self.buf))),
+            Ok(Some(opcode)) => Some(Ok((opcode, self.position, &self.buf))),
             Ok(None) => {
                 self.source = Source::Ended;
                 None
@@ -161,6 +177,7 @@ impl<'a> Records<'a> {
                             return Err(McapError::BadMagic.into());
                         }
                         self.expect_magic = false;
+                        self.file_at += MAGIC.len() as u64;
                         if self.after_footer {
                             return Ok(None);
                         }
@@ -174,6 +191,11 @@ impl<'a> Records<'a> {
                     if !read_body(file, len, &mut self.buf)? {
                         return Err(McapError::UnexpectedEof.into());
                     }
+                    self.position = RecordPosition {
+                        chunk_start: None,
+                        offset: self.file_at + PREFIX,
+                    };
+                    self.file_at = self.file_at.saturating_add(PREFIX).saturating_add(len);
                     self.after_footer = opcode == op::FOOTER;
                     self.expect_magic = self.after_footer;
                     return Ok(Some(opcode));
@@ -184,8 +206,14 @@ impl<'a> Records<'a> {
                 Source::Chunk {
                     chunk,
                     content_left,
+                    content,
+                    start,
                     ..
                 } => {
+                    self.position = RecordPosition {
+                        chunk_start: Some(*start),
+                        offset: *content - *content_left + PREFIX,
+                    };
                     return read_in_chunk(chunk, content_left, self.limit, &mut self.buf).map(Some);
                 }
             }
@@ -230,8 +258,11 @@ impl<'a> Records<'a> {
         self.source = Source::Chunk {
             chunk,
             content_left,
+            content: content_left,
+            start: self.file_at,
             padding,
         };
+        self.file_at = self.file_at.saturating_add(PREFIX).saturating_add(len);
         Ok(())
     }
 
