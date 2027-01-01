@@ -856,7 +856,7 @@ fn source_with_params(
                     default: None,
                 })
                 .collect(),
-            auto_markers: Vec::new(),
+            ..Default::default()
         },
     );
     source

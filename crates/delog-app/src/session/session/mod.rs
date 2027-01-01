@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::imaging::loader::Recording;
 use crate::ingest::mcap_schema::{PendingSchema, SchemaPrompter};
 use delog_core::diagnostics::{Diag, DiagRecord, DiagnosticHub, Severity};
 use delog_core::identity::SourceId;
@@ -127,6 +128,14 @@ impl IngestObserver for AppObserver {
     }
 }
 
+type Recordings = Arc<Mutex<HashMap<SourceId, Recording>>>;
+
+struct LoadTarget<'a> {
+    path: &'a Path,
+    label: &'a str,
+    recordings: &'a Recordings,
+}
+
 struct ActiveLoad {
     label: String,
     cancel: CancelToken,
@@ -141,6 +150,7 @@ pub struct Session {
     schema_prompter: Arc<SchemaPrompter>,
     schema_requests: std::sync::mpsc::Receiver<PendingSchema>,
     loads: Loads,
+    recordings: Recordings,
     #[cfg(test)]
     load_terminals: LoadTerminals,
     diagnostics: Arc<DiagnosticHub>,
@@ -203,6 +213,7 @@ impl Session {
             schema_prompter: Arc::new(schema_prompter),
             schema_requests,
             loads,
+            recordings: Recordings::default(),
             #[cfg(test)]
             load_terminals,
             diagnostics,
@@ -334,11 +345,16 @@ impl Session {
         self.sender.set_source_offsets(offsets)
     }
 
+    pub fn recording(&self, source: SourceId) -> Option<Recording> {
+        self.recordings.lock().unwrap().get(&source).cloned()
+    }
+
     /// Request removal of a source. Applied by the ingest thread
     /// (the single registry writer): it tombstones the source and its
     /// topics/fields, drops their stores, and publishes a new epoch off which
     /// the cache manager GCs the orphaned render caches.
     pub fn remove_source(&self, source: SourceId) {
+        self.recordings.lock().unwrap().remove(&source);
         self.sender.remove_source(source);
     }
 
@@ -383,6 +399,7 @@ impl Session {
         let schemas = Arc::clone(&self.schema_prompter);
         let metrics = Arc::clone(&self.metrics);
         let ctx = self.ctx.clone();
+        let recordings = Arc::clone(&self.recordings);
         let worker_cancel = cancel.clone();
         let worker_label = label.clone();
 
@@ -393,8 +410,11 @@ impl Session {
                     // Wall-clock parse time for this file (`parse_total`).
                     let _t = metrics.scope("parse_total");
                     run_parse(
-                        &path,
-                        &worker_label,
+                        &LoadTarget {
+                            path: &path,
+                            label: &worker_label,
+                            recordings: &recordings,
+                        },
                         &registry,
                         &sender,
                         worker_cancel,
@@ -488,14 +508,14 @@ impl Session {
 /// Sniff, pick a parser, and run it into the ingest sink. Diagnostics are
 /// emitted through the sink so they reach the same hub as parser diagnostics.
 fn run_parse(
-    path: &Path,
-    label: &str,
+    target: &LoadTarget<'_>,
     registry: &ParserRegistry,
     sender: &IngestSender,
     cancel: CancelToken,
     forced: Option<&str>,
     schemas: &dyn SchemaProvider,
 ) {
+    let LoadTarget { path, label, .. } = *target;
     let mut sink = sender.file_sink();
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -517,7 +537,7 @@ fn run_parse(
             ));
             return;
         };
-        run_with_parser(file, label, parser, sender, &mut sink, cancel, schemas);
+        run_with_parser(file, target, parser, sender, &mut sink, cancel, schemas);
         return;
     }
 
@@ -556,20 +576,25 @@ fn run_parse(
         }
     };
 
-    run_with_parser(file, label, parser, sender, &mut sink, cancel, schemas);
+    run_with_parser(file, target, parser, sender, &mut sink, cancel, schemas);
 }
 
 fn run_with_parser(
     file: File,
-    label: &str,
+    target: &LoadTarget<'_>,
     parser: Arc<dyn LogParser>,
     sender: &IngestSender,
     sink: &mut ChannelSink,
     cancel: CancelToken,
     schemas: &dyn SchemaProvider,
 ) {
-    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let LoadTarget { path, label, .. } = *target;
+    let recording = Recording::of(path.to_path_buf(), &file);
+    let total = recording.as_ref().map_or(0, |recording| recording.len);
     let source = sink.open_source(label, SourceKind::File);
+    if let Some(recording) = recording {
+        target.recordings.lock().unwrap().insert(source, recording);
+    }
     let ctl = ParseCtl::new(cancel, source, total).with_label(label);
     match parser.parse_interactive(Box::new(file), sink, &ctl, schemas) {
         Ok(_) => {}

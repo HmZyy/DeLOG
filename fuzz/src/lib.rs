@@ -7,9 +7,11 @@ use std::sync::OnceLock;
 
 use delog_core::diagnostics::Diag;
 use delog_core::identity::SourceId;
+use delog_core::images::FrameRef;
 use delog_core::ingest::{IngestSink, ParseSummary, ParsedBatch, SourceKind};
 use delog_core::parse_ctl::{CancelToken, ParseCtl};
-use delog_parsers::mavlink::{FrameDecoder, extract_fields};
+use delog_parsers::mavlink::{extract_fields, FrameDecoder};
+use delog_parsers::mcap::{read_frame, FrameError};
 use delog_parsers::{ArduPilotParser, LogParser, McapParser, TlogParser, ULogParser};
 
 #[derive(Default)]
@@ -51,7 +53,9 @@ pub fn fuzz_mavlink(data: &[u8]) {
 }
 
 pub fn fuzz_mcap(data: &[u8]) {
-    drive(&McapParser, data);
+    for (frame, read) in read_images(data) {
+        assert!(read.is_err() || read.is_ok_and(|len| len == frame.len as usize));
+    }
 }
 
 const PROTO: &str = r#"
@@ -68,6 +72,14 @@ message M {
   E e = 8;
   M again = 9;
   optional uint64 u = 10;
+}
+message I {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 step = 3;
+  string encoding = 4;
+  bytes data = 5;
+  sfixed64 t_ns = 6;
 }
 "#;
 
@@ -95,9 +107,19 @@ pub fn fuzz_mcap_protobuf(data: &[u8]) {
     let channel_id = writer
         .add_channel(schema, "/m", "protobuf", &BTreeMap::new())
         .expect("channel");
+    let images = writer
+        .add_schema("I", "protobuf", descriptor())
+        .expect("schema");
+    let image_id = writer
+        .add_channel(images, "/i", "protobuf", &BTreeMap::new())
+        .expect("channel");
     for (sequence, payload) in data.split(|byte| *byte == 0xff).enumerate() {
         let header = mcap::records::MessageHeader {
-            channel_id,
+            channel_id: if sequence % 2 == 0 {
+                channel_id
+            } else {
+                image_id
+            },
             sequence: sequence as u32,
             log_time: sequence as u64 * 1_000_000,
             publish_time: 0,
@@ -107,5 +129,26 @@ pub fn fuzz_mcap_protobuf(data: &[u8]) {
             .expect("message");
     }
     writer.finish().expect("finish");
-    drive(&McapParser, &writer.into_inner().into_inner());
+    let file = writer.into_inner().into_inner();
+    for (frame, read) in read_images(&file) {
+        assert_eq!(read, Ok(frame.len as usize));
+    }
+}
+
+fn read_images(file: &[u8]) -> Vec<(FrameRef, Result<usize, FrameError>)> {
+    let mut sink = NullSink;
+    let ctl = ParseCtl::new(CancelToken::new(), SourceId(0), file.len() as u64);
+    let Ok(summary) = McapParser.parse(Box::new(Cursor::new(file.to_vec())), &mut sink, &ctl)
+    else {
+        return Vec::new();
+    };
+    let images = summary.source_meta.images;
+    images
+        .iter()
+        .flat_map(|topic| topic.frames.iter().take(64))
+        .map(|frame| {
+            let read = read_frame(&mut Cursor::new(file), frame);
+            (*frame, read.map(|data| data.len()))
+        })
+        .collect()
 }

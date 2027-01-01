@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use delog_core::diagnostics::Diag;
-use delog_core::identity::{FieldId, SourceId};
+use delog_core::identity::{FieldId, SourceId, TopicId};
 use delog_core::snapshot::StoreSnapshot;
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::settings::AppSettings;
+use crate::imaging::image_topic;
 use crate::scene3d::vehicle::{
     GeoRef, ModelKind, NedReference, OriMapping, PosMapping, VehicleConfig, VehicleOwner,
     VehicleRuntime,
@@ -76,10 +77,22 @@ pub enum LayoutNode {
         annotations: Vec<AnnotationLayout>,
     },
     Scene3d(SceneLayout),
+    Image {
+        topic: String,
+    },
     Split {
         split: SplitLayout,
         children: Vec<LayoutNode>,
     },
+}
+
+impl FieldRef {
+    pub fn label(&self) -> String {
+        if self.field.is_empty() {
+            return self.topic.clone();
+        }
+        format!("{}.{}", self.topic, self.field)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -690,6 +703,9 @@ fn collect_node_field_refs(node: &LayoutNode, resolver: &mut Resolver<'_>) {
             }
         }
         LayoutNode::Scene3d(_) => {}
+        LayoutNode::Image { topic } => {
+            let _ = resolver.resolve_image(topic);
+        }
         LayoutNode::Split { children, .. } => {
             for child in children {
                 collect_node_field_refs(child, resolver);
@@ -753,12 +769,30 @@ pub(crate) struct Resolver<'a> {
 
 impl Resolver<'_> {
     pub(crate) fn resolve(&mut self, key: &FieldRef) -> Option<FieldId> {
+        self.resolve_with(key, Self::resolve_in_source)
+    }
+
+    pub(crate) fn resolve_image(&mut self, topic: &str) -> Option<TopicId> {
+        let key = FieldRef {
+            topic: topic.to_owned(),
+            field: String::new(),
+        };
+        self.resolve_with(&key, |resolver, source, key| {
+            image_topic(resolver.snapshot, source, &key.topic)
+        })
+    }
+
+    fn resolve_with<T: Copy>(
+        &mut self,
+        key: &FieldRef,
+        find: impl Fn(&Self, SourceId, &FieldRef) -> Option<T>,
+    ) -> Option<T> {
         if let Some(&source) = self.choices.get(key) {
-            return self.resolve_in_source(source, key).or_else(|| {
+            return find(self, source, key).or_else(|| {
                 self.unresolved.insert(key.clone());
                 self.diagnostics.push(layout_warning(format!(
-                    "{}.{} no longer exists in selected source",
-                    key.topic, key.field
+                    "{} no longer exists in selected source",
+                    key.label()
                 )));
                 None
             });
@@ -772,12 +806,12 @@ impl Resolver<'_> {
             .collect::<Vec<_>>();
         if live_sources.len() == 1 {
             let source = live_sources[0].entry.id;
-            let got = self.resolve_in_source(source, key);
+            let got = find(self, source, key);
             if got.is_none() {
                 self.unresolved.insert(key.clone());
                 self.diagnostics.push(layout_warning(format!(
-                    "{}.{} not found in loaded source",
-                    key.topic, key.field
+                    "{} not found in loaded source",
+                    key.label()
                 )));
             }
             return got;
@@ -786,7 +820,7 @@ impl Resolver<'_> {
         let matches = live_sources
             .iter()
             .filter_map(|source| {
-                self.resolve_in_source(source.entry.id, key)
+                find(self, source.entry.id, key)
                     .map(|field| (source.entry.id, source.entry.label.clone(), field))
             })
             .collect::<Vec<_>>();
@@ -795,8 +829,8 @@ impl Resolver<'_> {
             [] => {
                 self.unresolved.insert(key.clone());
                 self.diagnostics.push(layout_warning(format!(
-                    "{}.{} not found in loaded sources",
-                    key.topic, key.field
+                    "{} not found in loaded sources",
+                    key.label()
                 )));
                 None
             }

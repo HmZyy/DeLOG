@@ -166,6 +166,8 @@ impl DelogApp {
                         snapshot,
                         metrics: self.session.metrics(),
                         gpu: &mut self.gpu,
+                        frames: &mut self.frames,
+                        session: &self.session,
                         tile_manager: self.tile_manager.as_mut(),
                         tile_manager_error: self.tile_manager_error.as_deref(),
                         caches: &mut self.caches,
@@ -253,6 +255,14 @@ impl DelogApp {
                     }
                     if actions.export_kml {
                         self.spawn_export_kml_dialog(ui.ctx(), snapshot);
+                    }
+                    if let Some(drop) = actions.topic_drop
+                        && let Some(topic) = snapshot.topic(drop.topic)
+                    {
+                        workspace.drop_image(drop, &topic.entry.name);
+                    }
+                    for log in actions.logs {
+                        self.push_log(log);
                     }
                     if let Some(action) = actions.image {
                         match action {

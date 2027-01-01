@@ -842,6 +842,7 @@ mod tests {
                 level: Some(6),
                 text: "takeoff".to_owned(),
             }],
+            ..SourceMetadata::default()
         };
 
         ing.process(IngestMsg::CloseSource {
@@ -854,6 +855,31 @@ mod tests {
 
         let snap = store.load();
         assert_eq!(snap.source(source).unwrap().entry.meta, meta);
+    }
+
+    #[test]
+    fn close_source_publishes_metadata_holding_only_images() {
+        let mut ing = Ingestor::new(NullObserver);
+        let store = ing.store();
+        let source = open(&mut ing, "flight", SourceKind::File);
+        let meta = SourceMetadata {
+            images: vec![crate::images::ImageTopic {
+                topic: "cam".into(),
+                formats: Vec::new().into(),
+                frames: Vec::new().into(),
+            }],
+            ..SourceMetadata::default()
+        };
+
+        ing.process(IngestMsg::CloseSource {
+            source,
+            summary: ParseSummary {
+                source_meta: meta.clone(),
+                ..ParseSummary::default()
+            },
+        });
+
+        assert_eq!(store.load().source(source).unwrap().entry.meta, meta);
     }
 
     #[test]

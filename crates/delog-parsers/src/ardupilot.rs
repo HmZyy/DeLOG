@@ -796,6 +796,7 @@ impl<'a> Decoder<'a> {
                     markers.sort_by_key(|marker| marker.time_us);
                     markers
                 },
+                images: Vec::new(),
             },
         }
     }

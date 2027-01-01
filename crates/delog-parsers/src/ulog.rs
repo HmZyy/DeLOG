@@ -643,6 +643,7 @@ impl<'a> Decoder<'a> {
             source_meta: SourceMetadata {
                 params: self.params.clone(),
                 auto_markers: self.auto_markers.clone(),
+                images: Vec::new(),
             },
         }
     }

@@ -21,14 +21,19 @@
 //! ROS 2 and other encodings are reported and skipped. A warning is emitted if
 //! a file yields no topics because every channel was skipped.
 
+mod frame_reader;
+mod frame_rows;
+mod images;
 mod json;
 mod json_topic;
 mod protobuf;
 mod records;
+mod report;
 mod ros2;
 mod scan;
 mod schema_request;
 
+pub use frame_reader::{FrameError, MAX_FRAME_BYTES, read_frame};
 pub use schema_request::{
     ImportedSchemas, SchemaAnswer, SchemaChannel, SchemaKind, SchemaLoadError, SchemaProvider,
     SchemaRequest,
@@ -41,15 +46,19 @@ use std::sync::Arc;
 use arrow::array::Int64Builder;
 use arrow::datatypes::DataType;
 use delog_core::diagnostics::Diag;
-use delog_core::identity::{SourceId, SourceMetadata, SourceParam};
+use delog_core::identity::{SourceId, SourceParam};
+use delog_core::images::ImageTopic;
 use delog_core::ingest::{IngestSink, ParseSummary, ParsedBatch};
 use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::{TimeRange, TimestampUs};
 use mcap::records::Record;
+use prost_reflect::MessageDescriptor;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
+use self::frame_rows::HeldRows;
+use self::images::{ImageShape, RecordPosition};
 use self::json::Scalar;
 use self::json_topic::{AppendOutcome, Col, EventTopic, NumericTopic, dtype_of};
 use self::protobuf::{MessageTime, ProtobufChannel};
@@ -64,8 +73,6 @@ const BATCH_ROWS: usize = 8192;
 
 /// First, then every Nth, occurrence of a repeating problem is diagnosed.
 const DIAG_INTERVAL: u64 = 1024;
-
-const UNIX_2000_NS: u64 = 946_684_800_000_000_000;
 
 #[derive(Debug, Default)]
 pub struct McapParser;
@@ -162,6 +169,8 @@ struct Decoder<'a> {
     first_log_ns: Option<u64>,
     protobuf_topics: u64,
     answer: Option<SchemaAnswer>,
+    held: HeldRows,
+    images: Vec<ImageTopic>,
 }
 
 impl<'a> Decoder<'a> {
@@ -189,6 +198,8 @@ impl<'a> Decoder<'a> {
             first_log_ns: None,
             protobuf_topics: 0,
             answer: None,
+            held: HeldRows::default(),
+            images: Vec::new(),
         }
     }
 
@@ -212,6 +223,10 @@ impl<'a> Decoder<'a> {
             }
         }
 
+        if self.expects_images() {
+            self.held.activate();
+        }
+
         let mut reader = Records::from_start(src, self.total_bytes).map_err(ParseError::Io)?;
         let mut reported = 0u64;
         let mut index = 0u64;
@@ -225,19 +240,26 @@ impl<'a> Decoder<'a> {
                     (bytes_read as f32 / self.total_bytes as f32).min(1.0),
                 );
             }
-            let Some(next) = reader.next() else {
+            let Some(next) = reader.next_at() else {
                 break;
             };
             if self.ctl.cancelled_at(index) {
                 return self.cancelled();
             }
             let parsed = match next {
-                Ok((opcode, data)) => records::parse(opcode, data),
-                Err(ReadError::Io(error)) => return Err(ParseError::Io(error)),
+                Ok((opcode, position, data)) => {
+                    records::parse(opcode, data).map(|record| (record, position))
+                }
+                Err(ReadError::Io(error)) => {
+                    if self.held.is_active() {
+                        self.finish();
+                    }
+                    return Err(ParseError::Io(error));
+                }
                 Err(ReadError::Format(error)) => Err(error),
             };
             match parsed {
-                Ok(record) => self.handle_record(record, &mut index),
+                Ok((record, position)) => self.handle_record(record, position, &mut index),
                 Err(error) => {
                     self.note_stream_error(&error);
                     break;
@@ -267,6 +289,24 @@ impl<'a> Decoder<'a> {
         Ok(summary)
     }
 
+    fn expects_images(&self) -> bool {
+        self.scan.channels.iter().any(|(&id, channel)| {
+            channel.encoding() == ChannelEncoding::Protobuf
+                && self
+                    .message_type(id, channel.schema.as_ref())
+                    .is_ok_and(|message| ImageShape::is_image(&message))
+        })
+    }
+
+    fn message_type(
+        &self,
+        channel_id: u16,
+        schema: Option<&ScannedSchema>,
+    ) -> Result<MessageDescriptor, String> {
+        let chosen = self.answer.as_ref().and_then(|a| a.message(channel_id));
+        chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok)
+    }
+
     fn request_schemas(&mut self, provider: &dyn SchemaProvider) {
         let channels = schema_request::channels_without_schema(&self.scan);
         if channels.is_empty() {
@@ -286,7 +326,7 @@ impl<'a> Decoder<'a> {
         Err(ParseError::Cancelled)
     }
 
-    fn handle_record(&mut self, record: Record<'_>, index: &mut u64) {
+    fn handle_record(&mut self, record: Record<'_>, position: RecordPosition, index: &mut u64) {
         match record {
             Record::Schema { header, data } => {
                 self.schemas.insert(
@@ -313,7 +353,7 @@ impl<'a> Decoder<'a> {
                     log_ns: header.log_time,
                     publish_ns: header.publish_time,
                 };
-                self.ingest_message(header.channel_id, time, &data);
+                self.ingest_message(header.channel_id, time, position, &data);
                 *index += 1;
             }
             Record::Metadata(meta) => {
@@ -333,7 +373,13 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn ingest_message(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+    fn ingest_message(
+        &mut self,
+        channel_id: u16,
+        time: MessageTime,
+        position: RecordPosition,
+        data: &[u8],
+    ) {
         let log_time = time.log_ns;
         self.first_log_ns = Some(self.first_log_ns.map_or(log_time, |t| t.min(log_time)));
         if !self.plans.contains_key(&channel_id) {
@@ -370,7 +416,7 @@ impl<'a> Decoder<'a> {
         match kind {
             Kind::Numeric => self.ingest_numeric(channel_id, ts_us, data),
             Kind::Event => self.ingest_event(channel_id, ts_us),
-            Kind::Protobuf => self.ingest_protobuf(channel_id, time, data),
+            Kind::Protobuf => self.ingest_protobuf(channel_id, time, position, data),
             Kind::Skipped => {}
         }
     }
@@ -494,8 +540,7 @@ impl<'a> Decoder<'a> {
         topic: &str,
         schema: Option<&ScannedSchema>,
     ) -> ChannelPlan {
-        let chosen = self.answer.as_ref().and_then(|a| a.message(channel_id));
-        let message = match chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok) {
+        let message = match self.message_type(channel_id, schema) {
             Ok(message) => message,
             Err(reason) => {
                 let name = schema.map_or("", |s| s.name.as_str());
@@ -519,6 +564,9 @@ impl<'a> Decoder<'a> {
                 if let Some(diag) = channel.limits() {
                     self.diag(diag);
                 }
+                if channel.has_images() {
+                    self.held.activate();
+                }
                 ChannelPlan::Protobuf(Box::new(channel))
             }
             Err(error) => {
@@ -531,24 +579,35 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn ingest_protobuf(&mut self, channel_id: u16, time: MessageTime, data: &[u8]) {
+    fn ingest_protobuf(
+        &mut self,
+        channel_id: u16,
+        time: MessageTime,
+        position: RecordPosition,
+        data: &[u8],
+    ) {
         let source = self.source;
         if let Some(ChannelPlan::Protobuf(channel)) = self.plans.get_mut(&channel_id) {
-            let output = channel.append(time, data, source);
-            self.submit_output(output);
+            let output = channel.append(time, position, data, source);
+            self.submit_output(channel_id, output);
         }
     }
 
-    fn submit_output(&mut self, output: protobuf::Output) {
-        for batch in output.batches {
+    fn submit_output(&mut self, channel_id: u16, output: protobuf::Output) {
+        let main = self.held.push(channel_id, output.main);
+        self.submit_batches(main.into_iter().chain(output.batches));
+        for diag in output.diags {
+            self.diag(diag);
+        }
+    }
+
+    fn submit_batches(&mut self, batches: impl IntoIterator<Item = ParsedBatch>) {
+        for batch in batches {
             self.row_count += batch.rows() as u64;
             if let Some(range) = batch_range(&batch) {
                 self.time_range = Some(self.time_range.map_or(range, |r| r.union(range)));
             }
             self.sink.submit(batch);
-        }
-        for diag in output.diags {
-            self.diag(diag);
         }
     }
 
@@ -608,51 +667,6 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn note_stream_error(&mut self, error: &mcap::McapError) {
-        self.stream_errors += 1;
-        if self.stream_errors == 1 || self.stream_errors.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-stream",
-                format!("skipped {} bad message(s): {error}", self.stream_errors),
-            ));
-        }
-    }
-
-    fn note_unknown_channel(&mut self, channel_id: u16) {
-        if self.unknown_channels.insert(channel_id) {
-            self.diag(Diag::warning(
-                "mcap-unknown-channel",
-                format!("message on unknown channel {channel_id}; skipped"),
-            ));
-        }
-    }
-
-    fn note_bad_json(&mut self) {
-        self.bad_json += 1;
-        if self.bad_json == 1 || self.bad_json.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-bad-payload",
-                format!(
-                    "skipped {} payload(s) that were not JSON objects",
-                    self.bad_json
-                ),
-            ));
-        }
-    }
-
-    fn note_drift(&mut self) {
-        self.drift += 1;
-        if self.drift == 1 || self.drift.is_multiple_of(DIAG_INTERVAL) {
-            self.diag(Diag::warning(
-                "mcap-type-drift",
-                format!(
-                    "{} field value(s) did not match the channel schema",
-                    self.drift
-                ),
-            ));
-        }
-    }
-
     /// Flush partial batches.
     fn finish(&mut self) {
         let source = self.source;
@@ -664,8 +678,11 @@ impl<'a> Decoder<'a> {
                     self.plans.insert(id, ChannelPlan::Skipped)
             {
                 self.protobuf_topics += channel.topics();
-                let output = channel.finish(source);
-                self.submit_output(output);
+                let mut output = channel.finish(source);
+                if let Some(images) = output.images.take() {
+                    self.held.add_images(id, images);
+                }
+                self.submit_output(id, output);
                 continue;
             }
             let batch = match self.plans.get_mut(&id) {
@@ -679,40 +696,9 @@ impl<'a> Decoder<'a> {
                 self.sink.submit(batch);
             }
         }
-    }
-
-    fn diag(&mut self, diag: Diag) {
-        self.diagnostics += 1;
-        self.sink.diagnostic(diag.with_source(self.source));
-    }
-
-    fn summary(&self) -> ParseSummary {
-        let mut params = self.source_params.clone();
-        if !self.scan.is_json_only() {
-            let mut add = |name: &str, value: String| {
-                params.push(SourceParam {
-                    name: name.to_owned(),
-                    ty: "string".to_owned(),
-                    value,
-                    default: None,
-                });
-            };
-            add("mcap.channels", self.scan.describe());
-            if let Some(first) = self.first_log_ns {
-                add("mcap.time_base", time_base(first));
-            }
-        }
-        params.sort_by(|a, b| a.name.cmp(&b.name));
-        ParseSummary {
-            topic_count: self.emitted_topics.len() as u64 + self.protobuf_topics,
-            row_count: self.row_count,
-            time_range: self.time_range,
-            diagnostics: self.diagnostics,
-            source_meta: SourceMetadata {
-                params,
-                auto_markers: Vec::new(),
-            },
-        }
+        let (rows, images) = std::mem::take(&mut self.held).release();
+        self.submit_batches(rows);
+        self.images = images;
     }
 
     fn child_name(&mut self, base: &str) -> String {
@@ -746,14 +732,6 @@ impl<'a> Decoder<'a> {
             }
             n += 1;
         }
-    }
-}
-
-fn time_base(first_log_ns: u64) -> String {
-    if first_log_ns >= UNIX_2000_NS {
-        "Unix time".to_owned()
-    } else {
-        "not Unix time (for example, time since boot)".to_owned()
     }
 }
 

@@ -1,5 +1,7 @@
 //! Tiled plot workspace.
 
+pub(crate) mod image_pane;
+
 use std::collections::HashSet;
 use std::sync::{
     Arc,
@@ -10,7 +12,7 @@ use std::time::Instant;
 #[cfg(feature = "scripting")]
 use delog_api::control::{AnnotationInfo, PlotInfo};
 use delog_cache::CacheManager;
-use delog_core::identity::FieldId;
+use delog_core::identity::{FieldId, TopicId};
 use delog_core::snapshot::StoreSnapshot;
 
 use crate::map::mercator;
@@ -30,6 +32,8 @@ use crate::scene3d::vehicle;
 use crate::ui::components;
 use crate::ui::dialog;
 
+use self::image_pane::{ImagePane, TopicDrop};
+
 pub type TileTree = egui_tiles::Tree<Pane>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +48,7 @@ pub struct InspectorTrace {
 pub enum Pane {
     Plot(PlotPane),
     Scene3D(Scene3dPane),
+    Image(ImagePane),
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +266,7 @@ impl Workspace {
                         }
                     }));
                 }
-                Some(egui_tiles::Tile::Pane(Pane::Scene3D(_))) | None => {}
+                Some(egui_tiles::Tile::Pane(Pane::Scene3D(_) | Pane::Image(_))) | None => {}
                 Some(egui_tiles::Tile::Container(container)) => {
                     let children = container.children_vec();
                     for child in children {
@@ -321,6 +326,14 @@ impl Workspace {
         resolved
     }
 
+    pub fn reconnect_images(&mut self, snapshot: &StoreSnapshot) {
+        for tile in self.tree.tiles.tiles_mut() {
+            if let egui_tiles::Tile::Pane(Pane::Image(pane)) = tile {
+                pane.reconnect(snapshot);
+            }
+        }
+    }
+
     pub fn prune_removed_fields(&mut self, snapshot: &StoreSnapshot) -> Vec<FieldId> {
         let mut removed = Vec::new();
         for pane in self.plot_panes_mut() {
@@ -351,6 +364,11 @@ impl Workspace {
     }
 
     pub fn add_trace_to_first_plot(&mut self, field: FieldId) -> bool {
+        if self.plot_panes().next().is_none()
+            && let Some(root) = self.tree.root()
+        {
+            self.split_plot_at(root, SplitDirection::Horizontal, true);
+        }
         self.plot_panes_mut()
             .next()
             .is_some_and(|pane| pane.add_trace(field))
@@ -500,6 +518,103 @@ impl Workspace {
         self.focused = Some(pane);
     }
 
+    pub fn open_image(
+        &mut self,
+        topic: TopicId,
+        name: &str,
+        at: Option<(egui_tiles::TileId, DropEdge)>,
+    ) {
+        let pane = Pane::Image(ImagePane::new(Some(topic), name));
+        let pane = self.tree.tiles.insert_pane(pane);
+        let attached = match at {
+            Some((tile, edge)) => {
+                self.attach_split(tile, pane, edge.split_direction(), edge.insert_before())
+            }
+            None => match (self.last_image(), self.tree.root()) {
+                (Some(image), _) => self.attach_split(image, pane, SplitDirection::Vertical, false),
+                (None, Some(root)) => {
+                    self.attach_split(root, pane, SplitDirection::Horizontal, false)
+                }
+                (None, None) => None,
+            },
+        };
+        if attached.is_none() {
+            self.tree.root = Some(pane);
+        }
+        self.tree.make_active(|id, _| id == pane);
+        self.focused = Some(pane);
+    }
+
+    fn last_image(&self) -> Option<egui_tiles::TileId> {
+        let mut pending: Vec<_> = self.tree.root().into_iter().collect();
+        while let Some(id) = pending.pop() {
+            match self.tree.tiles.get(id) {
+                Some(egui_tiles::Tile::Pane(Pane::Image(_))) => return Some(id),
+                Some(egui_tiles::Tile::Container(container)) => {
+                    pending.extend(container.children())
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn show_image(&mut self, topic: TopicId, name: &str) {
+        let open = self.tree.tiles.iter().find_map(|(id, tile)| match tile {
+            egui_tiles::Tile::Pane(Pane::Image(pane)) if pane.topic == Some(topic) => Some(*id),
+            _ => None,
+        });
+        match open {
+            Some(tile) => {
+                self.tree.make_active(|id, _| id == tile);
+                self.focused = Some(tile);
+            }
+            None => self.open_image(topic, name, None),
+        }
+    }
+
+    pub fn drop_image(&mut self, drop: TopicDrop, name: &str) {
+        let TopicDrop { tile, edge, topic } = drop;
+        if edge.is_none()
+            && let Some(egui_tiles::Tile::Pane(Pane::Image(pane))) = self.tree.tiles.get_mut(tile)
+        {
+            pane.replace(topic, name);
+            self.focused = Some(tile);
+            return;
+        }
+        let at = match edge {
+            None if self.last_image().is_some() => None,
+            edge => Some((tile, edge.unwrap_or(DropEdge::Right))),
+        };
+        self.open_image(topic, name, at);
+    }
+
+    pub fn focused_image(&self) -> Option<TopicId> {
+        match self.tree.tiles.get(self.focused?) {
+            Some(egui_tiles::Tile::Pane(Pane::Image(pane))) => pane.topic,
+            _ => None,
+        }
+    }
+
+    pub fn step_target(&self, snapshot: &StoreSnapshot, t_us: i64, forward: bool) -> i64 {
+        match self.focused_image() {
+            Some(topic) => image_pane::image_step_target(snapshot, topic, t_us, forward),
+            None => crate::plotting::timeline::step_target(
+                snapshot,
+                self.focused_first_field(),
+                t_us,
+                forward,
+            ),
+        }
+    }
+
+    fn has_plot_or_image(&self) -> bool {
+        self.tree
+            .tiles
+            .tiles()
+            .any(|tile| matches!(tile, egui_tiles::Tile::Pane(Pane::Plot(_) | Pane::Image(_))))
+    }
+
     fn split_plot_at(
         &mut self,
         tile_id: egui_tiles::TileId,
@@ -578,6 +693,9 @@ impl Workspace {
                     // Insert at `index`; appending would shuffle the pane to
                     // the end of the parent.
                     insert_child_at(parent, index, replacement);
+                    if let egui_tiles::Container::Linear(linear) = parent {
+                        linear.shares.replace_with(tile_id, replacement);
+                    }
                     if let egui_tiles::Container::Tabs(tabs) = parent {
                         tabs.set_active(replacement);
                     }
@@ -601,7 +719,7 @@ impl Workspace {
         let previous_focus = self.focused;
         let closing_root = self.tree.root() == Some(tile_id);
         let removed = self.tree.remove_recursively(tile_id);
-        if closing_root || self.plot_panes().next().is_none() {
+        if closing_root || !self.has_plot_or_image() {
             *self = Self::new();
             self.focused = previous_focus;
         }
@@ -615,14 +733,16 @@ impl Workspace {
     pub(crate) fn plot_panes(&self) -> impl Iterator<Item = &PlotPane> + '_ {
         self.tree.tiles.tiles().filter_map(|tile| match tile {
             egui_tiles::Tile::Pane(Pane::Plot(pane)) => Some(pane),
-            egui_tiles::Tile::Pane(Pane::Scene3D(_)) | egui_tiles::Tile::Container(_) => None,
+            egui_tiles::Tile::Pane(Pane::Scene3D(_) | Pane::Image(_))
+            | egui_tiles::Tile::Container(_) => None,
         })
     }
 
     pub(crate) fn plot_panes_mut(&mut self) -> impl Iterator<Item = &mut PlotPane> + '_ {
         self.tree.tiles.tiles_mut().filter_map(|tile| match tile {
             egui_tiles::Tile::Pane(Pane::Plot(pane)) => Some(pane),
-            egui_tiles::Tile::Pane(Pane::Scene3D(_)) | egui_tiles::Tile::Container(_) => None,
+            egui_tiles::Tile::Pane(Pane::Scene3D(_) | Pane::Image(_))
+            | egui_tiles::Tile::Container(_) => None,
         })
     }
 
@@ -630,7 +750,8 @@ impl Workspace {
     pub(crate) fn plot_pane_mut(&mut self, tile: egui_tiles::TileId) -> Option<&mut PlotPane> {
         match self.tree.tiles.get_mut(tile)? {
             egui_tiles::Tile::Pane(Pane::Plot(pane)) => Some(pane),
-            egui_tiles::Tile::Pane(Pane::Scene3D(_)) | egui_tiles::Tile::Container(_) => None,
+            egui_tiles::Tile::Pane(Pane::Scene3D(_) | Pane::Image(_))
+            | egui_tiles::Tile::Container(_) => None,
         }
     }
 
@@ -840,6 +961,8 @@ pub struct WorkspaceActions {
     pub focus: Option<egui_tiles::TileId>,
     pub scrub_to: Option<i64>,
     pub image: Option<WorkspaceImageAction>,
+    pub logs: Vec<crate::ui::logging::PendingLog>,
+    pub topic_drop: Option<TopicDrop>,
     /// Manual X-view change (pan/zoom/reset); unlocks live-tail mode.
     pub view_changed: bool,
     pub view_moved: bool,
@@ -855,6 +978,8 @@ pub struct PlotServices<'a> {
     pub snapshot: &'a Arc<StoreSnapshot>,
     pub metrics: &'a Arc<delog_core::metrics::MetricsRegistry>,
     pub gpu: &'a mut GpuBridge,
+    pub frames: &'a mut crate::imaging::loader::FrameLoader,
+    pub session: &'a crate::session::session::Session,
     pub tile_manager: Option<&'a mut TileManager>,
     pub tile_manager_error: Option<&'a str>,
     pub caches: &'a mut CacheManager,
@@ -917,10 +1042,15 @@ impl egui_tiles::Behavior<Pane> for Behavior<'_> {
         // layout/tab/drag cost; `Σ pane_ui − Σ pane_total` is our per-pane
         // wrapper.
         let _pane_ui = self.services.metrics.scope("pane_ui");
-        match pane {
-            Pane::Plot(pane) => self.plot_ui(ui, tile_id, pane),
-            Pane::Scene3D(pane) => self.scene_ui(ui, tile_id, pane),
-        }
+        let window = self.services.window.0;
+        let (response, dropped) =
+            image_pane::topic_drop_zone(ui, window, tile_id, |ui| match pane {
+                Pane::Plot(pane) => self.plot_ui(ui, tile_id, pane),
+                Pane::Scene3D(pane) => self.scene_ui(ui, tile_id, pane),
+                Pane::Image(pane) => self.image_ui(ui, tile_id, pane),
+            });
+        self.actions.topic_drop = self.actions.topic_drop.or(dropped);
+        response
     }
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
@@ -931,6 +1061,7 @@ impl egui_tiles::Behavior<Pane> for Behavior<'_> {
                 format!("Plot ({count})").into()
             }
             Pane::Scene3D(_) => "3D View".into(),
+            Pane::Image(pane) => pane.topic_name.as_str().into(),
         }
     }
 
@@ -2468,7 +2599,8 @@ fn ordered_pair(
 fn fields_from_removed_tile(tile: egui_tiles::Tile<Pane>) -> Vec<FieldId> {
     match tile {
         egui_tiles::Tile::Pane(Pane::Plot(pane)) => pane.fields().collect(),
-        egui_tiles::Tile::Pane(Pane::Scene3D(_)) | egui_tiles::Tile::Container(_) => Vec::new(),
+        egui_tiles::Tile::Pane(Pane::Scene3D(_) | Pane::Image(_))
+        | egui_tiles::Tile::Container(_) => Vec::new(),
     }
 }
 

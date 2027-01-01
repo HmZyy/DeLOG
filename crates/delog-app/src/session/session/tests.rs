@@ -861,8 +861,11 @@ fn setup_failure_removes_the_provisional_source() {
     let mut registry = ParserRegistry::new();
     registry.register(Arc::new(StubSetupParser));
     run_parse(
-        &path,
-        "setup-failure",
+        &LoadTarget {
+            path: &path,
+            label: "setup-failure",
+            recordings: &Recordings::default(),
+        },
         &registry,
         &session.sender,
         CancelToken::new(),
@@ -945,4 +948,23 @@ fn skipping_the_schema_prompt_still_loads_the_other_channels() {
             .iter()
             .any(|r| r.diag.code == "mcap-protobuf-schema" && r.diag.message.contains("`/imu`"))
     );
+}
+
+#[test]
+fn a_loaded_file_is_remembered_until_its_source_is_removed() {
+    let path = temp_path("remembered");
+    File::create(&path).unwrap().write_all(b"setup").unwrap();
+    let mut session = Session::new(egui::Context::default());
+    let mut registry = ParserRegistry::new();
+    registry.register(Arc::new(StubSetupParser));
+    session.registry = Arc::new(registry);
+    session.open_path(path.clone(), None);
+    session.join_workers();
+    session.wait_until(|s| !s.snapshot().sources.is_empty());
+    let source = session.snapshot().sources[0].entry.id;
+    let recording = session.recording(source).unwrap();
+    assert_eq!((recording.path, recording.len), (path, 5));
+    assert!(recording.modified.is_some());
+    session.remove_source(source);
+    assert_eq!(session.recording(source), None);
 }

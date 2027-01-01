@@ -19,8 +19,13 @@ it in Python - both file parsers and analysis scripts - without recompiling.
   If a schema is missing or unusable, DéLOG asks for `.proto` files, a
   compiled descriptor set or JSON Schema files; skipping the prompt still loads the other channels. Repeated
   protobuf messages become child topics with one row per element, timed by the element's own
-  stamp when it is on the message clock. Images and other `bytes` fields are imported
-  as a size only. ROS 2 channels are recognized and reported, but not decoded yet.
+  stamp when it is on the message clock. Other than images,
+  `bytes` fields are imported as a size only. ROS 2 channels are recognized and
+  reported, but not decoded yet.
+- **Images synced with your data** - camera topics in protobuf MCAP files (raw, JPEG or PNG)
+  open in an image pane that follows the playhead. Double-click or drag the topic from the
+  data browser, then play, scrub or step frame by frame. Frames are read from the recording
+  when needed, so the file has to stay where it was opened.
 - **Live MAVLink telemetry** - stream from a vehicle over UDP, TCP, or serial through the
   same ingest path as files, and record incoming frames to a `.tlog`.
 - **Custom parsers** - add Python parsers for formats DéLOG doesn't ship, defining a single
