@@ -22,6 +22,7 @@
 //! a file yields no topics because every channel was skipped.
 
 mod json;
+mod json_topic;
 mod protobuf;
 mod records;
 mod ros2;
@@ -35,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, SeekFrom};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
+use arrow::array::Int64Builder;
 use arrow::datatypes::DataType;
 use delog_core::diagnostics::Diag;
 use delog_core::identity::{SourceId, SourceMetadata, SourceParam};
@@ -47,7 +48,8 @@ use mcap::records::Record;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
-use self::json::{FieldDtype, Scalar, WantedNode};
+use self::json::Scalar;
+use self::json_topic::{AppendOutcome, Col, EventTopic, NumericTopic, dtype_of};
 use self::protobuf::{MessageTime, ProtobufChannel};
 use self::records::{ReadError, Records};
 use self::scan::{ChannelEncoding, Scan, ScannedSchema};
@@ -133,68 +135,6 @@ enum ChannelPlan {
     Protobuf(Box<ProtobufChannel>),
     /// Structurally valid but nothing to emit (unsupported encoding or media).
     Skipped,
-}
-
-struct EventTopic {
-    schema: Arc<TopicSchema>,
-    ts: Int64Builder,
-    events: Int64Builder,
-    rows: usize,
-}
-
-impl EventTopic {
-    fn append(&mut self, ts_us: TimestampUs) {
-        self.ts.append_value(ts_us);
-        self.events.append_value(1);
-        self.rows += 1;
-    }
-
-    fn take_batch(&mut self, source: SourceId) -> ParsedBatch {
-        let timestamps = self.ts.finish();
-        let columns: Vec<ArrayRef> = vec![Arc::new(self.events.finish())];
-        self.rows = 0;
-        ParsedBatch::new(source, Arc::clone(&self.schema), timestamps, columns)
-    }
-}
-
-/// One channel's column builders and the field set extracted from each payload.
-struct NumericTopic {
-    schema: Arc<TopicSchema>,
-    wanted: WantedNode,
-    scratch: Vec<Scalar>,
-    cols: Vec<Col>,
-    ts: Int64Builder,
-    rows: usize,
-}
-
-enum AppendOutcome {
-    Ok { drift: bool },
-    BadJson,
-}
-
-impl NumericTopic {
-    fn take_batch(&mut self, source: SourceId) -> ParsedBatch {
-        let timestamps = self.ts.finish();
-        let columns: Vec<ArrayRef> = self.cols.iter_mut().map(Col::finish).collect();
-        self.rows = 0;
-        ParsedBatch::new(source, Arc::clone(&self.schema), timestamps, columns)
-    }
-
-    /// Decode one payload and append one row into the column builders.
-    fn append(&mut self, ts_us: TimestampUs, data: &[u8]) -> AppendOutcome {
-        if json::read_fields(data, &self.wanted, &mut self.scratch).is_err() {
-            return AppendOutcome::BadJson;
-        }
-        self.ts.append_value(ts_us);
-        let mut drift = false;
-        for (col, scalar) in self.cols.iter_mut().zip(&self.scratch) {
-            if matches!(col.append(scalar), Appended::Drift) {
-                drift = true;
-            }
-        }
-        self.rows += 1;
-        AppendOutcome::Ok { drift }
-    }
 }
 
 struct Decoder<'a> {
@@ -825,117 +765,6 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// A typed Arrow column builder mirroring the schema field order.
-enum Col {
-    Int(Int64Builder),
-    Float(Float64Builder),
-    Bool(BooleanBuilder),
-    Str(StringBuilder),
-}
-
-enum Appended {
-    Value,
-    Null,
-    /// The payload's JSON type did not match the channel's declared type.
-    Drift,
-}
-
-impl Col {
-    fn for_dtype(dtype: FieldDtype) -> Self {
-        match dtype {
-            FieldDtype::Int => Self::Int(Int64Builder::new()),
-            FieldDtype::Float => Self::Float(Float64Builder::new()),
-            FieldDtype::Bool => Self::Bool(BooleanBuilder::new()),
-            FieldDtype::Str => Self::Str(StringBuilder::new()),
-        }
-    }
-
-    /// Append one value, coercing int/float where lossless. A type mismatch
-    /// appends a null and reports drift rather than dropping the whole row.
-    fn append(&mut self, scalar: &Scalar) -> Appended {
-        match self {
-            Self::Int(builder) => match scalar {
-                Scalar::Int(value) => {
-                    builder.append_value(*value);
-                    Appended::Value
-                }
-                Scalar::Float(value)
-                    if value.is_finite()
-                        && value.fract() == 0.0
-                        && *value >= i64::MIN as f64
-                        && *value <= i64::MAX as f64 =>
-                {
-                    builder.append_value(*value as i64);
-                    Appended::Value
-                }
-                Scalar::Missing => {
-                    builder.append_null();
-                    Appended::Null
-                }
-                _ => {
-                    builder.append_null();
-                    Appended::Drift
-                }
-            },
-            Self::Float(builder) => match scalar {
-                Scalar::Int(value) => {
-                    builder.append_value(*value as f64);
-                    Appended::Value
-                }
-                Scalar::Float(value) => {
-                    builder.append_value(*value);
-                    Appended::Value
-                }
-                Scalar::Missing => {
-                    builder.append_null();
-                    Appended::Null
-                }
-                _ => {
-                    builder.append_null();
-                    Appended::Drift
-                }
-            },
-            Self::Bool(builder) => match scalar {
-                Scalar::Bool(value) => {
-                    builder.append_value(*value);
-                    Appended::Value
-                }
-                Scalar::Missing => {
-                    builder.append_null();
-                    Appended::Null
-                }
-                _ => {
-                    builder.append_null();
-                    Appended::Drift
-                }
-            },
-            Self::Str(builder) => match scalar {
-                Scalar::Str(value) => {
-                    builder.append_value(value);
-                    Appended::Value
-                }
-                Scalar::Missing => {
-                    builder.append_null();
-                    Appended::Null
-                }
-                _ => {
-                    builder.append_null();
-                    Appended::Drift
-                }
-            },
-        }
-    }
-
-    fn finish(&mut self) -> ArrayRef {
-        match self {
-            Self::Int(builder) => Arc::new(builder.finish()),
-            Self::Float(builder) => Arc::new(builder.finish()),
-            Self::Bool(builder) => Arc::new(builder.finish()),
-            Self::Str(builder) => Arc::new(builder.finish()),
-        }
-    }
-}
-
 fn time_base(first_log_ns: u64) -> String {
     if first_log_ns >= UNIX_2000_NS {
         "Unix time".to_owned()
@@ -947,15 +776,6 @@ fn time_base(first_log_ns: u64) -> String {
 fn batch_range(batch: &ParsedBatch) -> Option<TimeRange> {
     let times = batch.timestamps.values();
     TimeRange::new(*times.iter().min()?, *times.iter().max()?)
-}
-
-fn dtype_of(dtype: FieldDtype) -> DataType {
-    match dtype {
-        FieldDtype::Int => DataType::Int64,
-        FieldDtype::Float => DataType::Float64,
-        FieldDtype::Bool => DataType::Boolean,
-        FieldDtype::Str => DataType::Utf8,
-    }
 }
 
 fn sanitize_topic(raw: &str) -> String {
