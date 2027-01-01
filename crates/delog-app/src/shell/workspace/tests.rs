@@ -2011,3 +2011,49 @@ fn closing_the_old_copy_of_a_recording_connects_to_the_one_already_reopened() {
     workspace.reconnect_images(&snapshot_of(&identity));
     assert_eq!(only_image(&workspace).0, Some(reopened));
 }
+
+#[test]
+fn more_images_stack_below_the_first_one() {
+    let mut workspace = Workspace::new();
+    let plot = plot_tile_ids(&workspace)[0];
+    workspace.show_image(TopicId(1), "one");
+    let first = workspace.focused.unwrap();
+    let root = workspace.tree.root().unwrap();
+    assert_eq!(children(&workspace, root), [plot, first]);
+    let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(row))) =
+        workspace.tree.tiles.get_mut(root)
+    else {
+        panic!("expected a row");
+    };
+    row.shares.set_share(first, 3.0);
+
+    workspace.show_image(TopicId(2), "two");
+    let second = workspace.focused.unwrap();
+    let column = children(&workspace, root)[1];
+    assert_eq!(children(&workspace, root), [plot, column]);
+    assert_eq!(
+        workspace.tree.tiles.get_container(column).unwrap().kind(),
+        egui_tiles::ContainerKind::Vertical
+    );
+    assert_eq!(children(&workspace, column), [first, second]);
+    let Some(egui_tiles::Container::Linear(row)) = workspace.tree.tiles.get_container(root) else {
+        panic!("expected a row");
+    };
+    assert_eq!(row.shares[column], 3.0, "the column keeps its width");
+
+    workspace.drop_image(
+        TopicDrop {
+            tile: plot,
+            edge: None,
+            topic: TopicId(3),
+        },
+        "three",
+    );
+    let third = workspace.focused.unwrap();
+    assert_eq!(children(&workspace, column), [first, second, third]);
+
+    workspace.close_plot(second);
+    workspace.show_image(TopicId(4), "four");
+    let fourth = workspace.focused.unwrap();
+    assert_eq!(children(&workspace, column), [first, third, fourth]);
+}
