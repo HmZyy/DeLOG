@@ -70,6 +70,11 @@ mavlink = { version = "0.18.0", default-features = false, features = [
 ] }
 serialport = "4.9.0"
 
+# protobuf channels: runtime descriptors, .proto compilation, wire primitives
+prost = "0.14.4"
+prost-reflect = "0.16.5"
+protox = "0.10.0"
+
 # MCAP container: chunk decompression, schema/channel records, JSON payloads
 mcap = "0.25.0"
 
@@ -122,3 +127,8 @@ tiny_http = "0.12.0"
 
 [patch.crates-io]
 egui_graph = { path = "third_party/egui_graph" }
+
+# mcap 0.25 and 0.26 subtract unchecked when an uncompressed chunk lies about
+# its length. Release builds wrap and then report a framing error.
+[profile.dev.package.mcap]
+overflow-checks = false
