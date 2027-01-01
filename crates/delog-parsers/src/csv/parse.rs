@@ -12,6 +12,7 @@ use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::TimeRange;
 
+use super::preview::header_setting;
 use super::{CSV_PARSER_NAME, CsvConfig, CsvTimeAxis, parse_timestamp_us};
 use crate::batch_order::{is_sorted, sort_by_time};
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
@@ -73,7 +74,11 @@ impl LogParser for CsvParser {
             return Err(ParseError::SetupCancelled);
         }
 
-        let columns = plan_columns(&header, self.config.time, &first);
+        let mut columns = plan_columns(&header, self.config.time, &first);
+        let skipped_columns: Vec<usize> = columns
+            .extract_if(.., |column| is_header_extra(&header, &first, column.index))
+            .map(|column| column.index)
+            .collect();
         let schema = topic_schema(ctl.label(), &columns)?;
         let mut run = CsvRun {
             ctl,
@@ -84,6 +89,8 @@ impl LogParser for CsvParser {
             width: header.len(),
             builders: columns.iter().map(|c| ColumnBuilder::new(c.kind)).collect(),
             columns,
+            skipped_columns,
+            skipped_cells: 0,
             schema,
             timestamps: Vec::with_capacity(CSV_BATCH_ROWS),
             next_row: 0,
@@ -144,6 +151,8 @@ struct CsvRun<'a> {
     time: CsvTimeAxis,
     width: usize,
     columns: Vec<ValueColumn>,
+    skipped_columns: Vec<usize>,
+    skipped_cells: u64,
     builders: Vec<ColumnBuilder>,
     schema: Arc<TopicSchema>,
     timestamps: Vec<i64>,
@@ -206,6 +215,16 @@ impl CsvRun<'_> {
         };
         if record.len() > self.width {
             self.long_rows += 1;
+        }
+        for index in &self.skipped_columns {
+            if !record
+                .get(*index)
+                .unwrap_or_default()
+                .trim_ascii()
+                .is_empty()
+            {
+                self.skipped_cells += 1;
+            }
         }
         self.timestamps.push(timestamp);
         for (column, builder) in self.columns.iter_mut().zip(&mut self.builders) {
@@ -308,6 +327,15 @@ impl CsvRun<'_> {
                 format!(
                     "{} row(s) had more cells than the header; extra cells ignored",
                     self.long_rows
+                ),
+            ));
+        }
+        if self.skipped_cells > 0 {
+            warnings.push((
+                "csv-skipped-cells",
+                format!(
+                    "{} cell(s) ignored in columns that had no name and started out empty",
+                    self.skipped_cells
                 ),
             ));
         }
@@ -431,6 +459,12 @@ fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) ->
             }
         })
         .collect()
+}
+
+fn is_header_extra(header: &ByteRecord, first: &[ByteRecord], index: usize) -> bool {
+    let empty = |row: &ByteRecord| row.get(index).unwrap_or_default().trim_ascii().is_empty();
+    let name = String::from_utf8_lossy(header.get(index).unwrap_or_default());
+    (name.trim().is_empty() || header_setting(&name).is_some()) && first.iter().all(empty)
 }
 
 fn infer_kind(rows: &[&ByteRecord], index: usize) -> ColumnKind {

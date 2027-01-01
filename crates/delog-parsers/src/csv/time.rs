@@ -16,7 +16,7 @@ impl CsvTimeUnit {
         }
     }
 
-    fn micros_per_unit(self) -> f64 {
+    pub fn micros_per_unit(self) -> f64 {
         match self {
             Self::Seconds => 1e6,
             Self::Milliseconds => 1e3,

@@ -147,6 +147,29 @@ fn suggests_unit_from_epoch_magnitude() {
 }
 
 #[test]
+fn a_unit_in_brackets_sets_the_suggested_unit() {
+    for (header, unit) in [
+        ("Time(s)", CsvTimeUnit::Seconds),
+        ("Time (ms)", CsvTimeUnit::Milliseconds),
+        ("time [us]", CsvTimeUnit::Microseconds),
+        ("Time(ns)", CsvTimeUnit::Nanoseconds),
+    ] {
+        let p = preview(format!("{header},v\n5,1\n").as_bytes());
+        assert_eq!(p.declared_unit(0), Some(unit), "{header}");
+        assert_eq!(p.suggested_time(), Some((0, unit)), "{header}");
+    }
+    assert_eq!(preview(b"time,v\n5,1\n").declared_unit(0), None);
+}
+
+#[test]
+fn the_sample_interval_is_read_from_the_header() {
+    let p = preview(b"Time(s),CH1A,t0 = 8.8e-01, tInc = 2.000000e-07,\n0.88,1,,\n");
+    assert_eq!(p.sample_interval(), Some(2e-7));
+    assert_eq!(preview(b"t,tInc = 0\n1,\n").sample_interval(), None);
+    assert_eq!(preview(b"t,v\n1,2\n").sample_interval(), None);
+}
+
+#[test]
 fn no_suggestion_without_time_like_header() {
     let p = preview(b"a,b\n1,2\n");
     assert_eq!(p.suggested_time(), None);
@@ -415,6 +438,43 @@ mod parsing {
         );
         assert!(sink.batches.is_empty());
         assert!(sink.closed.is_none());
+    }
+
+    #[test]
+    fn empty_header_extras_are_not_imported() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"Time(s),CH1A,t0 = 8.8e-01, tInc = 2e-07,\n0.1,1,,\n0.2,2,,\n",
+        );
+        result.unwrap();
+        assert_eq!(field_names(&sink), ["CH1A"]);
+        assert_eq!(floats(&sink, "CH1A"), [Some(1.0), Some(2.0)]);
+        assert!(sink.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn named_columns_are_kept_even_when_empty() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"t,x,gain = 2\n1,,7\n2,,8\n",
+        );
+        result.unwrap();
+        assert_eq!(field_names(&sink), ["x", "gain = 2"]);
+    }
+
+    #[test]
+    fn late_data_in_a_skipped_column_is_reported() {
+        let mut text = String::from("t,x,\n");
+        for i in 0..CSV_BATCH_ROWS {
+            text.push_str(&format!("{i},1,\n"));
+        }
+        text.push_str("9000,1,5\n9001,1,6\n");
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+        result.unwrap();
+        assert_eq!(field_names(&sink), ["x"]);
+        let found = diags(&sink, "csv-skipped-cells");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].message.contains("2 cell(s)"));
     }
 
     #[test]

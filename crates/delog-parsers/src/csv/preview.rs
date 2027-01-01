@@ -71,6 +71,18 @@ impl CsvPreview {
         Some((index, unit))
     }
 
+    pub fn declared_unit(&self, index: usize) -> Option<CsvTimeUnit> {
+        unit_from_suffix(&self.header.get(index)?.trim().to_ascii_lowercase())
+    }
+
+    pub fn sample_interval(&self) -> Option<f64> {
+        self.header
+            .iter()
+            .filter_map(|cell| header_setting(cell))
+            .find(|(key, value)| key.eq_ignore_ascii_case("tinc") && *value > 0.0)
+            .map(|(_, value)| value)
+    }
+
     fn from_records(delimiter: u8, mut records: Vec<Vec<String>>, raw: Vec<u8>) -> Self {
         let header = if records.is_empty() {
             Vec::new()
@@ -152,6 +164,12 @@ fn detect_delimiter(raw: &[u8], eof: bool) -> u8 {
     best.0
 }
 
+pub(super) fn header_setting(cell: &str) -> Option<(&str, f64)> {
+    let (key, value) = cell.split_once('=')?;
+    let value = value.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some((key.trim(), value))
+}
+
 fn is_time_like(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     name == "t" || name == "ts" || name.starts_with("time")
@@ -159,13 +177,13 @@ fn is_time_like(name: &str) -> bool {
 
 fn unit_from_suffix(name: &str) -> Option<CsvTimeUnit> {
     let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
-    if ends(&["_ns", "_nsec"]) {
+    if ends(&["_ns", "_nsec", "(ns)", "[ns]"]) {
         Some(CsvTimeUnit::Nanoseconds)
-    } else if ends(&["_us", "_usec"]) {
+    } else if ends(&["_us", "_usec", "(us)", "[us]", "(µs)", "[µs]"]) {
         Some(CsvTimeUnit::Microseconds)
-    } else if ends(&["_ms", "_msec"]) {
+    } else if ends(&["_ms", "_msec", "(ms)", "[ms]"]) {
         Some(CsvTimeUnit::Milliseconds)
-    } else if ends(&["_s", "_sec"]) {
+    } else if ends(&["_s", "_sec", "(s)", "[s]"]) {
         Some(CsvTimeUnit::Seconds)
     } else {
         None
