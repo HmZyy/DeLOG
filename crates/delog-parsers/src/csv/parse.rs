@@ -1,8 +1,7 @@
-use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use ::csv::{ByteRecord, Reader, ReaderBuilder};
+use ::csv::ByteRecord;
 use arrow::array::{ArrayRef, Float64Builder, Int64Array, StringBuilder};
 use arrow::datatypes::DataType;
 use delog_core::diagnostics::Diag;
@@ -13,16 +12,14 @@ use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::TimeRange;
 
 use super::preview::header_setting;
-use super::{CSV_PARSER_NAME, CsvConfig, CsvTimeAxis, parse_timestamp_us};
+use super::source::{RowError, RowSource};
+use super::{
+    CSV_PARSER_NAME, CsvConfig, CsvTimeAxis, CsvTimeUnit, decimal_point, parse_timestamp_us,
+};
 use crate::batch_order::{is_sorted, sort_by_time};
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
 pub const CSV_BATCH_ROWS: usize = 8_192;
-
-const READ_BUFFER: usize = 1 << 20;
-const BOM: &[u8] = b"\xEF\xBB\xBF";
-
-type CsvReader = Reader<BufReader<Box<dyn ReadSeek>>>;
 
 pub struct CsvParser {
     config: CsvConfig,
@@ -52,20 +49,27 @@ impl LogParser for CsvParser {
         if ctl.is_cancelled() {
             return Err(ParseError::SetupCancelled);
         }
-        let (mut reader, skipped_bytes) =
-            open_reader(src, self.config.delimiter).map_err(setup_error)?;
+        let CsvConfig { delimiter, time } = self.config;
+        let mut source = RowSource::open(src, delimiter).map_err(setup_error)?;
         let mut header = ByteRecord::new();
-        if !reader.read_byte_record(&mut header).map_err(setup_error)? {
+        if !source.next(&mut header).map_err(setup_error)? {
             return Err(no_data_rows());
         }
-        check_time_column(self.config.time, header.len())?;
+        check_time_column(time, header.len())?;
 
         let mut first = Vec::new();
         let mut record = ByteRecord::new();
-        while first.len() < CSV_BATCH_ROWS
-            && reader.read_byte_record(&mut record).map_err(setup_error)?
-        {
-            first.push(record.clone());
+        let mut bad_row = None;
+        while first.len() < CSV_BATCH_ROWS {
+            match source.next(&mut record) {
+                Ok(true) => first.push(record.clone()),
+                Ok(false) => break,
+                Err(error) if error.is_bad_row() && !first.is_empty() => {
+                    bad_row = Some(error);
+                    break;
+                }
+                Err(error) => return Err(setup_error(error)),
+            }
         }
         if first.is_empty() {
             return Err(no_data_rows());
@@ -74,20 +78,34 @@ impl LogParser for CsvParser {
             return Err(ParseError::SetupCancelled);
         }
 
-        let mut columns = plan_columns(&header, self.config.time, &first);
+        let mut columns = plan_columns(&header, self.config, &first);
         let skipped_columns: Vec<usize> = columns
             .extract_if(.., |column| is_header_extra(&header, &first, column.index))
             .map(|column| column.index)
             .collect();
+        if bad_row.is_none()
+            && first.len() == CSV_BATCH_ROWS
+            && columns.iter().any(|column| column.cells.is_undecided())
+        {
+            look_ahead(&mut source, &mut columns, delimiter, ctl)?;
+            source = source.rewind().map_err(setup_error)?;
+            for _ in 0..=first.len() {
+                source.next(&mut record).map_err(setup_error)?;
+            }
+        }
         let schema = topic_schema(ctl.label(), &columns)?;
         let mut run = CsvRun {
             ctl,
             sink,
-            reader,
-            skipped_bytes,
-            time: self.config.time,
+            source,
+            bad_row,
+            delimiter,
+            time,
             width: header.len(),
-            builders: columns.iter().map(|c| ColumnBuilder::new(c.kind)).collect(),
+            builders: columns
+                .iter()
+                .map(|column| ColumnBuilder::new(column.cells.kind(), first.len()))
+                .collect(),
             columns,
             skipped_columns,
             skipped_cells: 0,
@@ -112,10 +130,46 @@ enum ColumnKind {
     Text,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CellTally {
+    numbers: u64,
+    texts: u64,
+    markers: u64,
+    first_text: Option<String>,
+}
+
+impl CellTally {
+    fn add(&mut self, cell: &[u8], delimiter: u8) {
+        let cell = cell.trim_ascii();
+        if cell.is_empty() {
+        } else if is_missing_marker(cell) {
+            self.markers += 1;
+        } else if parse_float(cell, delimiter).is_some() {
+            self.numbers += 1;
+        } else {
+            self.texts += 1;
+            self.first_text
+                .get_or_insert_with(|| String::from_utf8_lossy(cell).chars().take(40).collect());
+        }
+    }
+
+    fn is_undecided(&self) -> bool {
+        self.numbers == 0 && self.texts == 0
+    }
+
+    fn kind(&self) -> ColumnKind {
+        if self.texts > 0 || (self.numbers == 0 && self.markers > 0) {
+            ColumnKind::Text
+        } else {
+            ColumnKind::Float
+        }
+    }
+}
+
 struct ValueColumn {
     index: usize,
     name: String,
-    kind: ColumnKind,
+    cells: CellTally,
     bad_cells: u64,
 }
 
@@ -125,13 +179,10 @@ enum ColumnBuilder {
 }
 
 impl ColumnBuilder {
-    fn new(kind: ColumnKind) -> Self {
+    fn new(kind: ColumnKind, rows: usize) -> Self {
         match kind {
-            ColumnKind::Float => Self::Float(Float64Builder::with_capacity(CSV_BATCH_ROWS)),
-            ColumnKind::Text => Self::Text(StringBuilder::with_capacity(
-                CSV_BATCH_ROWS,
-                CSV_BATCH_ROWS * 8,
-            )),
+            ColumnKind::Float => Self::Float(Float64Builder::with_capacity(rows)),
+            ColumnKind::Text => Self::Text(StringBuilder::with_capacity(rows, rows * 8)),
         }
     }
 
@@ -146,8 +197,9 @@ impl ColumnBuilder {
 struct CsvRun<'a> {
     ctl: &'a ParseCtl,
     sink: &'a mut dyn IngestSink,
-    reader: CsvReader,
-    skipped_bytes: u64,
+    source: RowSource,
+    bad_row: Option<RowError>,
+    delimiter: u8,
     time: CsvTimeAxis,
     width: usize,
     columns: Vec<ValueColumn>,
@@ -172,18 +224,24 @@ impl CsvRun<'_> {
         }
         drop(first);
         self.emit()?;
+        if let Some(error) = self.bad_row.take() {
+            return Err(self.data_error(error));
+        }
 
         let mut record = ByteRecord::new();
         loop {
             let mut read = 0;
             while read < CSV_BATCH_ROWS {
-                match self.reader.read_byte_record(&mut record) {
+                match self.source.next(&mut record) {
                     Ok(true) => {
                         self.push(&record);
                         read += 1;
                     }
                     Ok(false) => break,
-                    Err(error) => return Err(self.data_error(error)),
+                    Err(error) => {
+                        self.emit()?;
+                        return Err(self.data_error(error));
+                    }
                 }
             }
             if read == 0 {
@@ -201,7 +259,7 @@ impl CsvRun<'_> {
         self.next_row += 1;
         let timestamp = match self.time {
             CsvTimeAxis::Column { index, unit } => {
-                match parse_timestamp_us(record.get(index).unwrap_or_default(), unit) {
+                match row_time(record, index, unit, self.delimiter) {
                     Some(timestamp) => timestamp,
                     None => {
                         self.skipped_rows += 1;
@@ -231,9 +289,9 @@ impl CsvRun<'_> {
             let cell = record.get(column.index).unwrap_or_default().trim_ascii();
             match builder {
                 ColumnBuilder::Float(builder) => {
-                    if cell.is_empty() {
+                    if cell.is_empty() || is_missing_marker(cell) {
                         builder.append_null();
-                    } else if let Some(value) = parse_float(cell) {
+                    } else if let Some(value) = parse_float(cell, self.delimiter) {
                         builder.append_value(value);
                     } else {
                         builder.append_null();
@@ -293,10 +351,10 @@ impl CsvRun<'_> {
     }
 
     fn bytes_read(&self) -> u64 {
-        self.skipped_bytes + self.reader.position().byte()
+        self.source.bytes_read()
     }
 
-    fn data_error(&self, error: ::csv::Error) -> ParseError {
+    fn data_error(&self, error: RowError) -> ParseError {
         if self.emitted_any {
             ParseError::Framing {
                 byte_offset: self.bytes_read(),
@@ -311,6 +369,17 @@ impl CsvRun<'_> {
         let source = self.ctl.source();
         let mut warnings = Vec::new();
         for column in &self.columns {
+            if let Some(text) = &column.cells.first_text
+                && column.cells.numbers > column.cells.texts
+            {
+                warnings.push((
+                    "csv-text-column",
+                    format!(
+                        "column `{}` was loaded as text and cannot be plotted, because of cells like `{text}`",
+                        column.name
+                    ),
+                ));
+            }
             if column.bad_cells > 0 {
                 warnings.push((
                     "csv-bad-cells",
@@ -391,20 +460,36 @@ impl CsvRun<'_> {
     }
 }
 
-fn open_reader(src: Box<dyn ReadSeek>, delimiter: u8) -> io::Result<(CsvReader, u64)> {
-    let mut buffered = BufReader::with_capacity(READ_BUFFER, src);
-    let skipped = if buffered.fill_buf()?.starts_with(BOM) {
-        buffered.consume(BOM.len());
-        BOM.len() as u64
-    } else {
-        0
-    };
-    let reader = ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .delimiter(delimiter)
-        .from_reader(buffered);
-    Ok((reader, skipped))
+fn look_ahead(
+    source: &mut RowSource,
+    columns: &mut [ValueColumn],
+    delimiter: u8,
+    ctl: &ParseCtl,
+) -> Result<(), ParseError> {
+    let mut open: Vec<&mut ValueColumn> = columns
+        .iter_mut()
+        .filter(|column| column.cells.is_undecided())
+        .collect();
+    let mut record = ByteRecord::new();
+    let mut rows = 0;
+    while !open.is_empty() && matches!(source.next(&mut record), Ok(true)) {
+        for column in &mut open {
+            column
+                .cells
+                .add(record.get(column.index).unwrap_or_default(), delimiter);
+        }
+        open.retain(|column| column.cells.is_undecided());
+        rows += 1;
+        if rows % CSV_BATCH_ROWS == 0 && ctl.is_cancelled() {
+            return Err(ParseError::SetupCancelled);
+        }
+    }
+    Ok(())
+}
+
+fn row_time(record: &ByteRecord, index: usize, unit: CsvTimeUnit, delimiter: u8) -> Option<i64> {
+    let cell = record.get(index).unwrap_or_default();
+    parse_timestamp_us(&decimal_point(cell, delimiter), unit)
 }
 
 fn check_time_column(time: CsvTimeAxis, width: usize) -> Result<(), ParseError> {
@@ -416,7 +501,8 @@ fn check_time_column(time: CsvTimeAxis, width: usize) -> Result<(), ParseError> 
     }
 }
 
-fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) -> Vec<ValueColumn> {
+fn plan_columns(header: &ByteRecord, config: CsvConfig, first: &[ByteRecord]) -> Vec<ValueColumn> {
+    let CsvConfig { delimiter, time } = config;
     let time_index = match time {
         CsvTimeAxis::Column { index, .. } => Some(index),
         CsvTimeAxis::RowNumber => None,
@@ -424,7 +510,7 @@ fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) ->
     let timed: Vec<&ByteRecord> = match time {
         CsvTimeAxis::Column { index, unit } => first
             .iter()
-            .filter(|row| parse_timestamp_us(row.get(index).unwrap_or_default(), unit).is_some())
+            .filter(|row| row_time(row, index, unit, delimiter).is_some())
             .collect(),
         CsvTimeAxis::RowNumber => Vec::new(),
     };
@@ -434,6 +520,7 @@ fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) ->
         timed
     };
     let mut used = HashSet::new();
+    let mut suffixes: HashMap<String, u64> = HashMap::new();
     header
         .iter()
         .enumerate()
@@ -446,15 +533,19 @@ fn plan_columns(header: &ByteRecord, time: CsvTimeAxis, first: &[ByteRecord]) ->
                 trimmed
             };
             let mut name = base.clone();
-            let mut suffix = 1;
             while !used.insert(name.clone()) {
-                suffix += 1;
+                let suffix = suffixes.entry(base.clone()).or_insert(1);
+                *suffix += 1;
                 name = format!("{base}_{suffix}");
+            }
+            let mut cells = CellTally::default();
+            for row in &sample {
+                cells.add(row.get(index).unwrap_or_default(), delimiter);
             }
             ValueColumn {
                 index,
                 name,
-                kind: infer_kind(&sample, index),
+                cells,
                 bad_cells: 0,
             }
         })
@@ -467,23 +558,11 @@ fn is_header_extra(header: &ByteRecord, first: &[ByteRecord], index: usize) -> b
     (name.trim().is_empty() || header_setting(&name).is_some()) && first.iter().all(empty)
 }
 
-fn infer_kind(rows: &[&ByteRecord], index: usize) -> ColumnKind {
-    let numeric = rows.iter().all(|row| {
-        let cell = row.get(index).unwrap_or_default().trim_ascii();
-        cell.is_empty() || parse_float(cell).is_some()
-    });
-    if numeric {
-        ColumnKind::Float
-    } else {
-        ColumnKind::Text
-    }
-}
-
 fn topic_schema(label: &str, columns: &[ValueColumn]) -> Result<Arc<TopicSchema>, ParseError> {
     let fields = columns
         .iter()
         .map(|column| {
-            let dtype = match column.kind {
+            let dtype = match column.cells.kind() {
                 ColumnKind::Float => DataType::Float64,
                 ColumnKind::Text => DataType::Utf8,
             };
@@ -500,8 +579,21 @@ fn topic_schema(label: &str, columns: &[ValueColumn]) -> Result<Arc<TopicSchema>
         })
 }
 
-fn parse_float(cell: &[u8]) -> Option<f64> {
-    std::str::from_utf8(cell).ok()?.parse::<f64>().ok()
+fn parse_float(cell: &[u8], delimiter: u8) -> Option<f64> {
+    std::str::from_utf8(&decimal_point(cell, delimiter))
+        .ok()?
+        .parse::<f64>()
+        .ok()
+}
+
+fn is_missing_marker(cell: &[u8]) -> bool {
+    const MARKERS: [&[u8]; 8] = [
+        b"n/a", b"na", b"#n/a", b"null", b"none", b"nil", b"-", b"--",
+    ];
+    cell.len() <= 4
+        && MARKERS
+            .iter()
+            .any(|marker| cell.eq_ignore_ascii_case(marker))
 }
 
 fn setup_error(error: impl std::fmt::Display) -> ParseError {

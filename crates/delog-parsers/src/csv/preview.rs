@@ -2,7 +2,7 @@ use std::io::{self, Read};
 
 use ::csv::{ByteRecord, ReaderBuilder};
 
-use super::{CSV_DELIMITERS, CSV_PREVIEW_ROWS, CsvTimeUnit};
+use super::{CSV_DELIMITERS, CSV_PREVIEW_ROWS, CsvTimeUnit, decimal_point};
 
 const READ_STEP: usize = 64 * 1024;
 const READ_CAP: usize = 4 * 1024 * 1024;
@@ -22,7 +22,7 @@ pub enum CsvPreviewError {
     Io(#[from] io::Error),
     #[error("file is empty")]
     Empty,
-    #[error("header and sample rows exceed 4 MiB")]
+    #[error("header and sample rows exceed 4 MiB, is a closing quote missing?")]
     HeaderTooLarge,
 }
 
@@ -59,20 +59,26 @@ impl CsvPreview {
 
     pub fn suggested_time(&self) -> Option<(usize, CsvTimeUnit)> {
         let index = self.header.iter().position(|name| is_time_like(name))?;
-        let name = self.header[index].trim().to_ascii_lowercase();
-        let unit = unit_from_suffix(&name)
+        Some((index, self.unit_for(index)))
+    }
+
+    pub fn unit_for(&self, index: usize) -> CsvTimeUnit {
+        self.declared_unit(index)
             .or_else(|| {
                 self.rows
-                    .first()
-                    .and_then(|row| row.get(index))
-                    .and_then(|cell| unit_from_magnitude(cell))
+                    .iter()
+                    .filter_map(|row| row.get(index))
+                    .find_map(|cell| unit_from_magnitude(&self.number_text(cell)))
             })
-            .unwrap_or(CsvTimeUnit::Seconds);
-        Some((index, unit))
+            .unwrap_or(CsvTimeUnit::Seconds)
+    }
+
+    pub fn number_text(&self, cell: &str) -> String {
+        String::from_utf8_lossy(&decimal_point(cell.as_bytes(), self.delimiter)).into_owned()
     }
 
     pub fn declared_unit(&self, index: usize) -> Option<CsvTimeUnit> {
-        unit_from_suffix(&self.header.get(index)?.trim().to_ascii_lowercase())
+        split_unit(&self.header.get(index)?.trim().to_ascii_lowercase()).1
     }
 
     pub fn sample_interval(&self) -> Option<f64> {
@@ -161,6 +167,16 @@ fn detect_delimiter(raw: &[u8], eof: bool) -> u8 {
             best = (delimiter, width);
         }
     }
+    if best.1 > 1 {
+        return best.0;
+    }
+    for delimiter in CSV_DELIMITERS {
+        let (records, _) = split(raw, delimiter, eof);
+        let width = records.iter().map(Vec::len).min().unwrap_or(0);
+        if width > best.1 {
+            best = (delimiter, width);
+        }
+    }
     best.0
 }
 
@@ -172,22 +188,28 @@ pub(super) fn header_setting(cell: &str) -> Option<(&str, f64)> {
 
 fn is_time_like(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
-    name == "t" || name == "ts" || name.starts_with("time")
+    let base = split_unit(&name).0;
+    base == "t" || name == "ts" || base == "ts" || name.starts_with("time")
 }
 
-fn unit_from_suffix(name: &str) -> Option<CsvTimeUnit> {
-    let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
-    if ends(&["_ns", "_nsec", "(ns)", "[ns]"]) {
-        Some(CsvTimeUnit::Nanoseconds)
-    } else if ends(&["_us", "_usec", "(us)", "[us]", "(µs)", "[µs]"]) {
-        Some(CsvTimeUnit::Microseconds)
-    } else if ends(&["_ms", "_msec", "(ms)", "[ms]"]) {
-        Some(CsvTimeUnit::Milliseconds)
-    } else if ends(&["_s", "_sec", "(s)", "[s]"]) {
-        Some(CsvTimeUnit::Seconds)
-    } else {
-        None
+fn split_unit(name: &str) -> (&str, Option<CsvTimeUnit>) {
+    const SUFFIXES: [(CsvTimeUnit, &[&str]); 4] = [
+        (CsvTimeUnit::Nanoseconds, &["_ns", "_nsec", "(ns)", "[ns]"]),
+        (
+            CsvTimeUnit::Microseconds,
+            &["_us", "_usec", "(us)", "[us]", "(µs)", "[µs]"],
+        ),
+        (CsvTimeUnit::Milliseconds, &["_ms", "_msec", "(ms)", "[ms]"]),
+        (CsvTimeUnit::Seconds, &["_s", "_sec", "(s)", "[s]"]),
+    ];
+    for (unit, suffixes) in SUFFIXES {
+        for suffix in suffixes {
+            if let Some(base) = name.strip_suffix(suffix) {
+                return (base.trim_end(), Some(unit));
+            }
+        }
     }
+    (name, None)
 }
 
 fn unit_from_magnitude(cell: &str) -> Option<CsvTimeUnit> {

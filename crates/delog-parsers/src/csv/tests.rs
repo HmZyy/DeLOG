@@ -170,6 +170,30 @@ fn the_sample_interval_is_read_from_the_header() {
 }
 
 #[test]
+fn short_time_names_with_a_unit_are_suggested() {
+    let p = preview(b"t_us,t_s,roll\n1000,0.001,1\n");
+    assert_eq!(p.suggested_time(), Some((0, CsvTimeUnit::Microseconds)));
+    let p = preview(b"t_ambient,x\n20,1\n");
+    assert_eq!(p.suggested_time(), None);
+}
+
+#[test]
+fn a_units_row_does_not_hide_an_epoch_time() {
+    let p = preview(b"time,v\nms,V\n1714564803250,1\n");
+    assert_eq!(p.suggested_time(), Some((0, CsvTimeUnit::Milliseconds)));
+}
+
+#[test]
+fn a_trailing_separator_does_not_hide_the_delimiter() {
+    assert_eq!(
+        preview(b"time_ms;a;b\n1000;2;3;\n1001;2;3;\n").delimiter,
+        b';'
+    );
+    assert_eq!(preview(b"t;a\n0,5;1,5;\n1,0;2,5;\n").delimiter, b';');
+    assert_eq!(preview(b"Time(s),CH1A,t0 = 1,\n1,2,\n").delimiter, b',');
+}
+
+#[test]
 fn no_suggestion_without_time_like_header() {
     let p = preview(b"a,b\n1,2\n");
     assert_eq!(p.suggested_time(), None);
@@ -329,7 +353,7 @@ mod parsing {
         for i in 0..CSV_BATCH_ROWS {
             text.push_str(&format!("{i},{i}\n"));
         }
-        text.push_str(&format!("{CSV_BATCH_ROWS},N/A\n"));
+        text.push_str(&format!("{CSV_BATCH_ROWS},ERR\n"));
         let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
         result.unwrap();
         let values = floats(&sink, "a");
@@ -424,9 +448,9 @@ mod parsing {
             delimiter: b';',
             ..column(0, CsvTimeUnit::Seconds)
         };
-        let (result, sink) = run(config, b"t;a\n1;2,5\n");
+        let (result, sink) = run(config, b"t;a\n1;x,y\n");
         result.unwrap();
-        assert_eq!(texts(&sink, "a"), [Some("2,5".to_owned())]);
+        assert_eq!(texts(&sink, "a"), [Some("x,y".to_owned())]);
     }
 
     #[test]
@@ -438,6 +462,116 @@ mod parsing {
         );
         assert!(sink.batches.is_empty());
         assert!(sink.closed.is_none());
+    }
+
+    fn rows_text(header: &str, count: usize, row: impl Fn(usize) -> String) -> String {
+        let mut text = format!("{header}\n");
+        for i in 0..count {
+            text.push_str(&row(i));
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn an_unclosed_quote_keeps_earlier_rows_and_is_reported() {
+        for bad in [100, CSV_BATCH_ROWS + 500] {
+            let text = rows_text("t,note,v", 20_000, |i| {
+                if i == bad {
+                    format!("{i},\"abc,1")
+                } else {
+                    format!("{i},ok,1")
+                }
+            });
+            let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+            let Err(ParseError::Framing { detail, .. }) = result else {
+                panic!("expected a framing error, got {result:?}");
+            };
+            assert!(detail.contains("quote"), "{detail}");
+            assert!(detail.contains(&format!("line {}", bad + 2)), "{detail}");
+            assert_eq!(timestamps(&sink).len(), bad);
+            assert_eq!(sink.closed.as_ref().unwrap().row_count, bad as u64);
+        }
+    }
+
+    #[test]
+    fn a_closed_quote_at_the_end_of_the_file_is_fine() {
+        for end in ["\"a\nb\"", "\"a\"\"\"", "\"a\"\n", "5\""] {
+            let text = format!("t,note\n1,x\n2,{end}");
+            let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+            result.unwrap();
+            assert_eq!(timestamps(&sink).len(), 2, "{end}");
+        }
+    }
+
+    #[test]
+    fn a_runaway_row_stops_the_load_early() {
+        let mut text = rows_text("t,note", 10, |i| format!("{i},ok"));
+        text.push_str("10,\"");
+        text.push_str(&"x".repeat(24 * 1024 * 1024));
+        text.push_str("\"\n11,ok\n");
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+        let Err(ParseError::Framing { detail, .. }) = result else {
+            panic!("expected a framing error");
+        };
+        assert!(detail.contains("16 MiB"), "{detail}");
+        assert_eq!(timestamps(&sink).len(), 10);
+    }
+
+    #[test]
+    fn late_values_decide_the_type_of_a_column_that_starts_empty() {
+        let text = rows_text("t,event,fix,never", 9_010, |i| {
+            if i < 9_000 {
+                format!("{i},,N/A,")
+            } else {
+                format!("{i},FAILSAFE,1.5,")
+            }
+        });
+        let (result, sink) = run(column(0, CsvTimeUnit::Seconds), text.as_bytes());
+        result.unwrap();
+        assert_eq!(timestamps(&sink).len(), 9_010);
+        assert_eq!(timestamps(&sink)[1], 1_000_000);
+        assert_eq!(texts(&sink, "event")[9_000].as_deref(), Some("FAILSAFE"));
+        assert_eq!(floats(&sink, "fix")[9_000], Some(1.5));
+        assert_eq!(floats(&sink, "never")[9_000], None);
+        assert!(sink.diagnostics.is_empty(), "{:?}", sink.diagnostics);
+    }
+
+    #[test]
+    fn missing_value_markers_keep_a_column_numeric() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"t,a,mode\n1,2,NONE\n2,N/A,NONE\n3,null,NONE\n4,-,NONE\n",
+        );
+        result.unwrap();
+        assert_eq!(floats(&sink, "a"), [Some(2.0), None, None, None]);
+        assert_eq!(texts(&sink, "mode")[0].as_deref(), Some("NONE"));
+        assert!(sink.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_mostly_numeric_column_loaded_as_text_is_reported() {
+        let (result, sink) = run(
+            column(0, CsvTimeUnit::Seconds),
+            b"t,a,mode\n1,2,AUTO\n2,ERR,AUTO\n3,4,7\n",
+        );
+        result.unwrap();
+        let found = diags(&sink, "csv-text-column");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].message.contains("`a`") && found[0].message.contains("ERR"));
+    }
+
+    #[test]
+    fn decimal_commas_are_read_in_semicolon_files() {
+        let config = CsvConfig {
+            delimiter: b';',
+            ..column(0, CsvTimeUnit::Seconds)
+        };
+        let (result, sink) = run(config, b"t;v\n0;1,5\n0,5;-2,25e1\n1;3\n");
+        result.unwrap();
+        assert_eq!(timestamps(&sink), [0, 500_000, 1_000_000]);
+        assert_eq!(floats(&sink, "v"), [Some(1.5), Some(-22.5), Some(3.0)]);
+        assert!(sink.diagnostics.is_empty());
     }
 
     #[test]

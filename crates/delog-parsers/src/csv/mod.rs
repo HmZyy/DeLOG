@@ -1,5 +1,6 @@
 mod parse;
 mod preview;
+mod source;
 mod time;
 
 #[cfg(test)]
@@ -7,7 +8,7 @@ mod tests;
 
 pub use parse::{CSV_BATCH_ROWS, CsvParser};
 pub use preview::{CsvPreview, CsvPreviewError};
-pub use time::{CsvTimeUnit, parse_timestamp_us};
+pub use time::{CsvTimeUnit, decimal_point, parse_timestamp_us};
 
 pub const CSV_PARSER_NAME: &str = "csv";
 pub const CSV_PREVIEW_ROWS: usize = 5;

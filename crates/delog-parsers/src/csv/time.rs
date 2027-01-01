@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvTimeUnit {
     Seconds,
@@ -43,4 +45,17 @@ pub fn parse_timestamp_us(cell: &[u8], unit: CsvTimeUnit) -> Option<i64> {
 fn is_integer(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn decimal_point(cell: &[u8], delimiter: u8) -> Cow<'_, [u8]> {
+    if delimiter != b';' || cell.contains(&b'.') {
+        return Cow::Borrowed(cell);
+    }
+    let mut commas = (0..cell.len()).filter(|index| cell[*index] == b',');
+    let (Some(comma), None) = (commas.next(), commas.next()) else {
+        return Cow::Borrowed(cell);
+    };
+    let mut fixed = cell.to_vec();
+    fixed[comma] = b'.';
+    Cow::Owned(fixed)
 }
