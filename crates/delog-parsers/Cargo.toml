@@ -14,13 +14,20 @@ arrow = { workspace = true }
 bytes = { workspace = true }
 mavlink = { workspace = true }
 mcap = { workspace = true }
+zstd = { workspace = true }
+lz4 = { workspace = true }
 parquet = { workspace = true }
+prost = { workspace = true }
+prost-reflect = { workspace = true }
+protox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+prost-reflect = { workspace = true, features = ["text-format"] }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "ulog"

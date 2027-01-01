@@ -1,5 +1,7 @@
 //! Centered info/error message popups with an OK button (egui-native).
 
+use super::dialog::{self, Tone};
+
 pub struct MessagePopup {
     title: String,
     text: String,
@@ -26,34 +28,22 @@ impl MessagePopup {
     /// Draw the popup centered on screen. Returns `false` once dismissed
     /// (OK button, title-bar close or Escape).
     pub fn show(&self, ctx: &egui::Context, id: egui::Id) -> bool {
-        let mut open = true;
         let mut dismissed = false;
         egui::Window::new(&self.title)
             .id(id)
-            .open(&mut open)
+            .title_bar(false)
+            .frame(dialog::frame(ctx))
             .collapsible(false)
             .resizable(false)
             .default_pos(ctx.content_rect().center())
             .pivot(egui::Align2::CENTER_CENTER)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (icon, tint) = if self.error {
-                        (
-                            crate::ui::icons::circle_alert(),
-                            ui.visuals().error_fg_color,
-                        )
-                    } else {
-                        (crate::ui::icons::info(), ui.visuals().text_color())
-                    };
-                    ui.add(
-                        egui::Image::new(icon)
-                            .tint(tint)
-                            .fit_to_exact_size(egui::vec2(20.0, 20.0)),
-                    );
-                    ui.label(&self.text);
-                });
-                ui.vertical_centered(|ui| {
-                    if ui.button("OK").clicked() {
+                dialog::fixed_width(ui, dialog::FORM);
+                dialog::header(ui, &self.title, "");
+                let tone = if self.error { Tone::Error } else { Tone::Info };
+                dialog::notice(ui, tone, &self.text);
+                dialog::actions(ui, |ui| {
+                    if dialog::primary(ui, true, "OK").clicked() {
                         dismissed = true;
                     }
                 });
@@ -61,12 +51,15 @@ impl MessagePopup {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             dismissed = true;
         }
-        open && !dismissed
+        !dismissed
     }
 }
 
 /// Draw every queued popup, dropping the ones that were dismissed.
 pub fn show_all(popups: &mut Vec<MessagePopup>, ctx: &egui::Context) {
+    if ctx.memory(|memory| memory.top_modal_layer().is_some()) {
+        return;
+    }
     let mut index = 0usize;
     popups.retain(|popup| {
         let id = egui::Id::new(("message-popup", index));
@@ -104,6 +97,25 @@ mod tests {
         let ctx = egui::Context::default();
         let popup = MessagePopup::info("KML export", "exported 1 vehicle trajectory");
         assert!(run_frame(&ctx, egui::RawInput::default(), &popup));
+    }
+
+    #[test]
+    fn popups_wait_for_an_open_modal_dialog() {
+        let ctx = egui::Context::default();
+        let mut popups = vec![MessagePopup::error("KML export", "boom")];
+        let mut pass = |input, modal: bool| {
+            let _ = ctx.run_ui(input, |ui| {
+                if modal {
+                    egui::Modal::new(egui::Id::new("modal")).show(ui.ctx(), |ui| ui.label("x"));
+                }
+                show_all(&mut popups, ui.ctx());
+            });
+            popups.len()
+        };
+        pass(egui::RawInput::default(), true);
+        assert_eq!(pass(escape_press(), true), 1);
+        pass(egui::RawInput::default(), false);
+        assert_eq!(pass(escape_press(), false), 0);
     }
 
     #[test]

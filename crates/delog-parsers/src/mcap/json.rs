@@ -574,10 +574,7 @@ mod tests {
         }"##;
         let plan = plan_schema(schema).unwrap();
         let keys: Vec<&str> = plan.fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            ["head.id", "left.x", "left.y", "right.x", "right.y"]
-        );
+        assert_eq!(keys, ["head.id", "left.x", "left.y", "right.x", "right.y"]);
     }
 
     #[test]

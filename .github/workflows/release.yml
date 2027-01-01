@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           # Default builds: embedded-Python scripting ON.
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             name: linux-x86_64
             bin: delog
             cargo_args: ""
@@ -29,7 +29,7 @@ jobs:
             bin: delog.exe
             cargo_args: ""
           # Scripting-free builds: drop default features (Python/code editor).
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             name: linux-x86_64-no-scripting
             bin: delog
             cargo_args: "--no-default-features"
@@ -49,6 +49,12 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libgl1-mesa-dev libudev-dev
 
+      - name: Install Python (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
       - name: Install Rust (pinned via rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
@@ -56,6 +62,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked -p delog-app ${{ matrix.cargo_args }}
+
+      - name: Check the required glibc version (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/ci/check-glibc.sh 2.35 "target/release/${{ matrix.bin }}"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -90,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             name: linux-x86_64-bundled
           - os: windows-latest
             name: windows-x86_64-bundled
@@ -116,7 +126,7 @@ jobs:
         run: |
           py="$(scripts/ci/fetch-python-standalone.sh "$PWD/staging/python")"
           echo "PYO3_PYTHON=$py" >> "$GITHUB_ENV"
-          echo 'RUSTFLAGS=-C link-arg=-Wl,-rpath,$ORIGIN/python/lib' >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$PWD/staging/python/lib -C link-arg=-Wl,-rpath,\$ORIGIN/python/lib" >> "$GITHUB_ENV"
 
       - name: Fetch bundled Python runtime (Windows)
         if: runner.os == 'Windows'
@@ -125,6 +135,10 @@ jobs:
 
       - name: Build bundled binary
         run: cargo build --release --locked -p delog-app --no-default-features --features bundled-python
+
+      - name: Check the required glibc version (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/ci/check-glibc.sh 2.35 target/release/delog
 
       - name: Stage binary (Linux)
         if: runner.os == 'Linux'

@@ -1,3 +1,4 @@
+use crate::ui::dialog;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -69,110 +70,110 @@ impl ConnectionDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, open: &mut bool) -> Option<Endpoint> {
         self.poll_folder_picker();
+        if !*open {
+            return None;
+        }
         let mut out = None;
         let mut close = false;
         egui::Window::new("MAVLink Connection")
-            .open(open)
+            .title_bar(false)
+            .frame(dialog::frame(ctx))
             .collapsible(false)
             .default_pos(ctx.content_rect().center())
             .pivot(egui::Align2::CENTER_CENTER)
             .resizable(false)
             .show(ctx, |ui| {
-                egui::Grid::new("live_endpoint_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label("Mode");
-                        let prev_kind = self.kind;
-                        egui::ComboBox::from_id_salt("live_endpoint_kind")
-                            .selected_text(self.kind.label())
-                            .show_ui(ui, |ui| {
-                                for kind in EndpointKind::ALL {
-                                    ui.selectable_value(&mut self.kind, kind, kind.label());
-                                }
-                            });
-                        // Swap to the new mode's default port only if the user
-                        // hadn't customized the old one.
-                        if self.kind != prev_kind && self.port.trim() == default_port(prev_kind) {
-                            self.port = default_port(self.kind).to_owned();
-                        }
-                        ui.end_row();
-
-                        if self.kind == EndpointKind::Serial {
-                            ui.label("Serial");
-                            ui.text_edit_singleline(&mut self.serial_path);
-                            ui.end_row();
-                            ui.label("Baud");
-                            ui.text_edit_singleline(&mut self.baud);
-                            ui.end_row();
-                        } else {
-                            ui.label(match self.kind {
-                                EndpointKind::UdpServer => "Bind",
-                                EndpointKind::TcpClient => "Remote",
-                                EndpointKind::Serial => {
-                                    unreachable!(
-                                        "serial endpoint is handled before host and port fields"
-                                    )
-                                }
-                            });
-                            ui.text_edit_singleline(&mut self.host);
-                            ui.end_row();
-                            ui.label("Port");
-                            ui.text_edit_singleline(&mut self.port);
-                            ui.end_row();
-                        }
-                    });
-
-                ui.add_space(6.0);
-                ui.checkbox(&mut self.recording_enabled, "Record .tlog");
-                if self.recording_enabled {
-                    egui::Grid::new("live_recording_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label("Folder");
-                            ui.horizontal(|ui| {
-                                if self.recording_dir.trim().is_empty() {
-                                    ui.weak("No folder selected");
-                                } else {
-                                    ui.monospace(self.recording_dir.trim());
-                                }
-                                let picking = self.folder_picker.is_some();
-                                if ui
-                                    .add_enabled(!picking, egui::Button::new("Choose Folder..."))
-                                    .clicked()
-                                {
-                                    self.choose_recording_folder(ui.ctx());
-                                }
-                            });
-                            ui.end_row();
+                dialog::fixed_width(ui, dialog::FORM);
+                dialog::header(ui, "MAVLink Connection", "");
+                let prev_kind = self.kind;
+                dialog::field(ui, "Mode", |ui| {
+                    egui::ComboBox::from_id_salt("live_endpoint_kind")
+                        .width(ui.available_width())
+                        .selected_text(self.kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in EndpointKind::ALL {
+                                ui.selectable_value(&mut self.kind, kind, kind.label());
+                            }
                         });
+                });
+                // Swap to the new mode's default port only if the user
+                // hadn't customized the old one.
+                if self.kind != prev_kind && self.port.trim() == default_port(prev_kind) {
+                    self.port = default_port(self.kind).to_owned();
+                }
+                if self.kind == EndpointKind::Serial {
+                    dialog::field(ui, "Device", |ui| {
+                        dialog::text_field(ui, &mut self.serial_path)
+                    });
+                    dialog::field(ui, "Baud rate", |ui| dialog::text_field(ui, &mut self.baud));
+                } else {
+                    let label = if self.kind == EndpointKind::UdpServer {
+                        "Listen on"
+                    } else {
+                        "Connect to"
+                    };
+                    dialog::field(ui, label, |ui| dialog::text_field(ui, &mut self.host));
+                    dialog::field(ui, "Port", |ui| dialog::text_field(ui, &mut self.port));
+                }
+
+                dialog::field(ui, "Recording", |ui| {
+                    ui.checkbox(
+                        &mut self.recording_enabled,
+                        "Save incoming frames to a .tlog",
+                    );
+                });
+                if self.recording_enabled {
+                    dialog::field(ui, "Folder", |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let picking = self.folder_picker.is_some();
+                            if ui
+                                .add_enabled(!picking, egui::Button::new("Choose Folder..."))
+                                .clicked()
+                            {
+                                self.choose_recording_folder(ui.ctx());
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let dir = self.recording_dir.trim();
+                                    let (text, color) = if dir.is_empty() {
+                                        ("No folder selected", dialog::hint_color(ui))
+                                    } else {
+                                        (dir, dialog::body_color(ui))
+                                    };
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(text).color(color))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(text);
+                                },
+                            );
+                        });
+                    });
                 }
 
                 if let Some(error) = &self.error {
-                    ui.add_space(6.0);
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add_space(4.0);
+                    dialog::notice(ui, dialog::Tone::Error, error);
                 }
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Connect").clicked() {
+                dialog::actions(ui, |ui| {
+                    if dialog::primary(ui, true, "Connect").clicked() {
                         match (self.endpoint(), self.recording_path()) {
                             (Ok(endpoint), Ok(_recording)) => {
                                 out = Some(endpoint);
-                                self.error = None;
                                 close = true;
                             }
                             (Err(err), _) | (_, Err(err)) => self.error = Some(err),
                         }
                     }
-                    if ui.button("Cancel").clicked() {
-                        self.error = None;
+                    if dialog::secondary(ui, "Cancel").clicked() {
                         close = true;
                     }
                 });
             });
-        if close {
+        if close || dialog::escape_pressed(ctx) {
+            self.error = None;
             *open = false;
         }
         out
@@ -353,6 +354,50 @@ mod tests {
             folder_picker: None,
             error: None,
         }
+    }
+
+    fn dialog_frame(
+        ctx: &egui::Context,
+        dialog: &mut ConnectionDialog,
+        open: &mut bool,
+        events: Vec<egui::Event>,
+    ) -> bool {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            dialog.ui(ui.ctx(), open);
+        });
+        ctx.memory(|memory| {
+            memory
+                .areas()
+                .visible_layer_ids()
+                .iter()
+                .any(|layer| layer.id == egui::Id::new("MAVLink Connection"))
+        })
+    }
+
+    #[test]
+    fn a_closed_dialog_is_not_drawn_and_escape_closes_an_open_one() {
+        let ctx = egui::Context::default();
+        let mut dialog = ConnectionDialog::default();
+        let mut open = false;
+        assert!(!dialog_frame(&ctx, &mut dialog, &mut open, Vec::new()));
+
+        open = true;
+        assert!(dialog_frame(&ctx, &mut dialog, &mut open, Vec::new()));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        dialog_frame(&ctx, &mut dialog, &mut open, vec![escape]);
+        assert!(!open);
+        dialog_frame(&ctx, &mut dialog, &mut open, Vec::new());
+        assert!(!dialog_frame(&ctx, &mut dialog, &mut open, Vec::new()));
     }
 
     #[test]

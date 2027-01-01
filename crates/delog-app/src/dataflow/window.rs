@@ -11,6 +11,7 @@ use super::controller::PublishedSources;
 use super::editor::{DataFlowEditor, EditorAction};
 use super::store::GraphStore;
 use crate::ui::components::LibraryAction;
+use crate::ui::dialog;
 use crate::ui::logging::LogLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,24 +376,25 @@ impl DataFlowUi {
             return;
         };
         let mut decision = None;
-        let response = egui::Modal::new(egui::Id::new("dataflow-close-confirm")).show(ctx, |ui| {
-            ui.heading("Save changes?");
-            ui.label(format!(
-                "Save changes to “{}” before closing?",
-                editor.name_edit
-            ));
+        let response = dialog::modal(ctx, "dataflow-close-confirm").show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::NARROW);
+            dialog::header(ui, "Save changes?", "");
+            dialog::text(
+                ui,
+                format!("Save changes to “{}” before closing?", editor.name_edit),
+            );
             if let Some(error) = &self.close_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                dialog::notice(ui, dialog::Tone::Error, error);
             }
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+            dialog::actions(ui, |ui| {
+                if dialog::primary(ui, true, "Save").clicked() {
                     decision = Some(CloseDecision::Save);
                 }
-                if ui.button("Discard").clicked() {
-                    decision = Some(CloseDecision::Discard);
-                }
-                if ui.button("Cancel").clicked() {
+                if dialog::secondary(ui, "Cancel").clicked() {
                     decision = Some(CloseDecision::Cancel);
+                }
+                if dialog::danger_quiet(ui, "Discard").clicked() {
+                    decision = Some(CloseDecision::Discard);
                 }
             });
         });
@@ -443,22 +445,13 @@ impl DataFlowUi {
         let Some(name) = self.pending_delete.clone() else {
             return;
         };
-        let mut decision = None;
-        let response = egui::Modal::new(egui::Id::new("dataflow-delete-confirm")).show(ctx, |ui| {
-            ui.heading("Delete dataflow?");
-            ui.label(format!("Delete “{name}” from the library?"));
-            ui.horizontal(|ui| {
-                if ui.button("Delete").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
-        if response.should_close() && decision.is_none() {
-            decision = Some(false);
+        let decision = dialog::Confirm {
+            title: "Delete dataflow?",
+            message: &format!("Delete “{name}” from the library?"),
+            confirm: "Delete",
+            cancel: "Cancel",
         }
+        .show(ctx);
         if let Some(delete) = decision {
             if delete {
                 match self.store.delete(&name) {

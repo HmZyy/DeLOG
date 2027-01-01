@@ -1009,31 +1009,13 @@ impl ScriptsPanel {
         let Some(name) = self.pending_delete.clone() else {
             return;
         };
-        let mut keep_open = true;
-        let mut decision: Option<bool> = None;
-        egui::Window::new("Delete script?")
-            .collapsible(false)
-            .default_pos(ctx.content_rect().center())
-            .pivot(egui::Align2::CENTER_CENTER)
-            .resizable(false)
-            .open(&mut keep_open)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Delete \u{201c}{name}\u{201d}? This cannot be undone."
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
-        // Closing via [x] is treated as cancel.
-        if !keep_open {
-            decision = decision.or(Some(false));
+        let decision = crate::ui::dialog::Confirm {
+            title: "Delete script?",
+            message: &format!("Delete \u{201c}{name}\u{201d}? This cannot be undone."),
+            confirm: "Delete",
+            cancel: "Cancel",
         }
+        .show(ctx);
         match decision {
             Some(true) => {
                 self.status = match self.library.delete(&name) {

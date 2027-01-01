@@ -46,6 +46,7 @@ use crate::session::session::Session;
 use crate::shell::layout_apply::{LayoutApply, LoadOutcome, PendingLayout};
 use crate::sync::sync_window::SyncWindow;
 use crate::ui::diagnostics::DiagnosticsDock;
+use crate::ui::dialog;
 use crate::ui::docks::{AppDockController, AppDockTab};
 use crate::ui::logging::{LogLevel, LogRecord, LoggingDock, PendingLog};
 use crate::ui::performance::{PerformanceDock, PerformanceSnapshot, ResourceSummary, TraceSummary};
@@ -451,6 +452,118 @@ enum LayoutManagerAction {
     Delete(String),
 }
 
+impl LayoutManagerDialog {
+    fn ui(&mut self, ui: &mut egui::Ui, close: &mut bool) -> Option<LayoutManagerAction> {
+        let mut action = None;
+        if self.layouts.is_empty() {
+            dialog::hint(ui, crate::ui::empty::no_saved("layouts"));
+        } else {
+            self.layouts_ui(ui, &mut action);
+        }
+        let selected = self.selected.and_then(|i| self.layouts.get(i).cloned());
+        dialog::actions(ui, |ui| {
+            if let Some(name) = &selected
+                && dialog::primary(ui, true, "Load").clicked()
+            {
+                action = Some(LayoutManagerAction::Load(name.clone()));
+            }
+            *close = dialog::secondary(ui, "Close").clicked();
+            if let Some(name) = &selected
+                && dialog::danger_quiet(ui, "Delete").clicked()
+            {
+                action = Some(LayoutManagerAction::Delete(name.clone()));
+            }
+        });
+        action
+    }
+
+    fn layouts_ui(&mut self, ui: &mut egui::Ui, action: &mut Option<LayoutManagerAction>) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(200.0);
+                dialog::outlined(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            let justified = egui::Layout::top_down_justified(egui::Align::Min);
+                            ui.with_layout(justified, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for (i, name) in self.layouts.iter().enumerate() {
+                                    let row =
+                                        egui::Button::selectable(self.selected == Some(i), name)
+                                            .truncate();
+                                    if ui.add(row).clicked() {
+                                        self.selected = Some(i);
+                                        self.rename_to = name.clone();
+                                        self.duplicate_to = format!("{name}_copy");
+                                    }
+                                }
+                            });
+                        });
+                });
+            });
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                let selected = self.selected.and_then(|i| self.layouts.get(i).cloned());
+                let Some(name) = selected else {
+                    dialog::hint(
+                        ui,
+                        "Select a layout to load, rename, duplicate or delete it.",
+                    );
+                    return;
+                };
+                ui.strong(&name);
+                ui.add_space(4.0);
+                let can_rename = !self.rename_to.trim().is_empty() && self.rename_to.trim() != name;
+                if name_row(ui, "Rename to", &mut self.rename_to, can_rename, "Rename") {
+                    *action = Some(LayoutManagerAction::Rename {
+                        from: name.clone(),
+                        to: self.rename_to.clone(),
+                    });
+                }
+                let can_duplicate = !self.duplicate_to.trim().is_empty();
+                if name_row(
+                    ui,
+                    "Duplicate as",
+                    &mut self.duplicate_to,
+                    can_duplicate,
+                    "Duplicate",
+                ) {
+                    *action = Some(LayoutManagerAction::Duplicate {
+                        from: name.clone(),
+                        to: self.duplicate_to.clone(),
+                    });
+                }
+            });
+        });
+    }
+}
+
+fn name_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    enabled: bool,
+    button: &str,
+) -> bool {
+    dialog::hint(ui, label);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let clicked = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(button).min_size(egui::vec2(84.0, 0.0)),
+                )
+                .clicked();
+            dialog::text_field(ui, value);
+            clicked
+        },
+    )
+    .inner
+}
+
 pub struct DelogApp {
     session: Session,
     #[cfg(feature = "scripting")]
@@ -493,6 +606,7 @@ pub struct DelogApp {
     exported_kml: mpsc::Receiver<Result<String, String>>,
     exported_kml_tx: mpsc::Sender<Result<String, String>>,
     message_popups: Vec<crate::ui::message_popup::MessagePopup>,
+    schema_dialog: crate::ingest::mcap_schema::SchemaDialog,
     exported_profiling: mpsc::Receiver<ProfilingExportResult>,
     exported_profiling_tx: mpsc::Sender<ProfilingExportResult>,
     data_export: crate::export::data_export::DataExportState,
@@ -662,6 +776,7 @@ impl DelogApp {
             exported_kml,
             exported_kml_tx,
             message_popups: Vec::new(),
+            schema_dialog: crate::ingest::mcap_schema::SchemaDialog::default(),
             exported_profiling,
             exported_profiling_tx,
             data_export: crate::export::data_export::DataExportState::default(),
@@ -2778,116 +2893,52 @@ impl DelogApp {
         if self.save_layout_dialog.open {
             let mut open = self.save_layout_dialog.open;
             egui::Window::new("Save Layout")
-                .open(&mut open)
+                .title_bar(false)
+                .frame(dialog::frame(ctx))
                 .collapsible(false)
                 .default_pos(ctx.content_rect().center())
                 .pivot(egui::Align2::CENTER_CENTER)
-                .default_width(280.0)
+                .resizable(false)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut self.save_layout_dialog.name);
+                    dialog::fixed_width(ui, dialog::NARROW);
+                    dialog::header(ui, "Save Layout", "");
+                    let name = dialog::field(ui, "Name", |ui| {
+                        dialog::text_field(ui, &mut self.save_layout_dialog.name)
                     });
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
+                    let submitted =
+                        name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    dialog::actions(ui, |ui| {
+                        if dialog::primary(ui, true, "Save").clicked() || submitted {
                             let snapshot = self.session.snapshot();
                             self.save_layout(&snapshot);
-                            self.save_layout_dialog.open = false;
+                            open = false;
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.save_layout_dialog.open = false;
+                        if dialog::secondary(ui, "Cancel").clicked() {
+                            open = false;
                         }
                     });
                 });
-            self.save_layout_dialog.open &= open;
+            self.save_layout_dialog.open &= open && !dialog::escape_pressed(ctx);
         }
 
         if self.layout_manager_dialog.open {
             let mut open = self.layout_manager_dialog.open;
             let mut action = None;
             egui::Window::new("Manage Layouts")
-                .open(&mut open)
+                .title_bar(false)
+                .frame(dialog::frame(ctx))
                 .collapsible(false)
                 .default_pos(ctx.content_rect().center())
                 .pivot(egui::Align2::CENTER_CENTER)
-                .default_width(520.0)
+                .resizable(false)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_min_width(180.0);
-                            if self.layout_manager_dialog.layouts.is_empty() {
-                                ui.weak(crate::ui::empty::no_saved("layouts"));
-                            } else {
-                                for (i, name) in
-                                    self.layout_manager_dialog.layouts.iter().enumerate()
-                                {
-                                    if ui
-                                        .selectable_label(
-                                            self.layout_manager_dialog.selected == Some(i),
-                                            name,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.layout_manager_dialog.selected = Some(i);
-                                        self.layout_manager_dialog.rename_to = name.clone();
-                                        self.layout_manager_dialog.duplicate_to =
-                                            format!("{name}_copy");
-                                    }
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.vertical(|ui| {
-                            let selected = self
-                                .layout_manager_dialog
-                                .selected
-                                .and_then(|i| self.layout_manager_dialog.layouts.get(i).cloned());
-                            let Some(name) = selected else {
-                                ui.weak("Select a layout.");
-                                return;
-                            };
-
-                            ui.strong(&name);
-                            if ui.button("Load").clicked() {
-                                action = Some(LayoutManagerAction::Load(name.clone()));
-                            }
-                            ui.separator();
-                            ui.label("Rename to");
-                            ui.text_edit_singleline(&mut self.layout_manager_dialog.rename_to);
-                            let can_rename =
-                                !self.layout_manager_dialog.rename_to.trim().is_empty()
-                                    && self.layout_manager_dialog.rename_to.trim() != name;
-                            if ui
-                                .add_enabled(can_rename, egui::Button::new("Rename"))
-                                .clicked()
-                            {
-                                action = Some(LayoutManagerAction::Rename {
-                                    from: name.clone(),
-                                    to: self.layout_manager_dialog.rename_to.clone(),
-                                });
-                            }
-                            ui.separator();
-                            ui.label("Duplicate as");
-                            ui.text_edit_singleline(&mut self.layout_manager_dialog.duplicate_to);
-                            let can_duplicate =
-                                !self.layout_manager_dialog.duplicate_to.trim().is_empty();
-                            if ui
-                                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
-                                .clicked()
-                            {
-                                action = Some(LayoutManagerAction::Duplicate {
-                                    from: name.clone(),
-                                    to: self.layout_manager_dialog.duplicate_to.clone(),
-                                });
-                            }
-                            ui.separator();
-                            if ui.button("Delete").clicked() {
-                                action = Some(LayoutManagerAction::Delete(name));
-                            }
-                        });
-                    });
+                    dialog::fixed_width(ui, dialog::WIDE);
+                    dialog::header(ui, "Manage Layouts", "");
+                    let mut close = false;
+                    action = self.layout_manager_dialog.ui(ui, &mut close);
+                    open &= !close;
                 });
-            self.layout_manager_dialog.open &= open;
+            self.layout_manager_dialog.open &= open && !dialog::escape_pressed(ctx);
             if let Some(action) = action {
                 let snapshot = self.session.snapshot();
                 self.apply_layout_manager_action(action, &snapshot);
@@ -2898,51 +2949,59 @@ impl DelogApp {
             let mut apply = false;
             let mut skip = false;
             egui::Window::new("Map Layout Fields")
+                .title_bar(false)
+                .frame(dialog::frame(ctx))
                 .collapsible(false)
                 .default_pos(ctx.content_rect().center())
                 .pivot(egui::Align2::CENTER_CENTER)
-                .default_width(440.0)
+                .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "{} ambiguous field(s) in `{}`",
-                        pending.ambiguity_count(),
-                        pending.name
-                    ));
-                    ui.separator();
-                    for ambiguity in pending.ambiguities_mut() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{}.{}",
-                                ambiguity.field.topic, ambiguity.field.field
-                            ));
-                            let selected = ambiguity
-                                .candidates
-                                .get(ambiguity.selected)
-                                .map(|c| c.label.as_str())
-                                .unwrap_or("source");
-                            egui::ComboBox::from_id_salt((
-                                "layout-field-map",
-                                &ambiguity.field.topic,
-                                &ambiguity.field.field,
-                            ))
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                for (i, candidate) in ambiguity.candidates.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut ambiguity.selected,
-                                        i,
-                                        &candidate.label,
-                                    );
-                                }
-                            });
+                    dialog::fixed_width(ui, dialog::FORM);
+                    dialog::header(ui, "Map Layout Fields", "");
+                    dialog::text(
+                        ui,
+                        format!(
+                            "{} ambiguous field(s) in `{}`",
+                            pending.ambiguity_count(),
+                            pending.name
+                        ),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for ambiguity in pending.ambiguities_mut() {
+                                ui.add_space(4.0);
+                                let field =
+                                    format!("{}.{}", ambiguity.field.topic, ambiguity.field.field);
+                                dialog::hint(ui, field);
+                                let selected = ambiguity
+                                    .candidates
+                                    .get(ambiguity.selected)
+                                    .map(|c| c.label.as_str())
+                                    .unwrap_or("source");
+                                egui::ComboBox::from_id_salt((
+                                    "layout-field-map",
+                                    &ambiguity.field.topic,
+                                    &ambiguity.field.field,
+                                ))
+                                .width(ui.available_width())
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    for (i, candidate) in ambiguity.candidates.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut ambiguity.selected,
+                                            i,
+                                            &candidate.label,
+                                        );
+                                    }
+                                });
+                            }
                         });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
+                    dialog::actions(ui, |ui| {
+                        if dialog::primary(ui, true, "Apply").clicked() {
                             apply = true;
                         }
-                        if ui.button("Skip unresolved").clicked() {
+                        if dialog::secondary(ui, "Skip unresolved").clicked() {
                             skip = true;
                         }
                     });
@@ -3704,6 +3763,10 @@ impl eframe::App for DelogApp {
         if self.show_about {
             self.show_about = crate::ui::about::show(ui.ctx());
         }
+        while let Some(pending) = self.session.take_schema_request() {
+            self.schema_dialog.push(pending);
+        }
+        self.schema_dialog.ui(ui.ctx());
         crate::ui::message_popup::show_all(&mut self.message_popups, ui.ctx());
         let settings_before = self
             .settings_dialog
