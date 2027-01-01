@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
-use std::io::SeekFrom;
+use std::io::{ErrorKind, SeekFrom};
 
 use delog_core::parse_ctl::ParseCtl;
 use mcap::records::{Record, op};
-use mcap::sans_io::linear_reader::{LinearReadEvent, LinearReader, LinearReaderOptions};
-use mcap::sans_io::summary_reader::{SummaryReadEvent, SummaryReader, SummaryReaderOptions};
 
 use crate::parser::{ParseError, ReadSeek};
 
+use super::records::{self, ReadError, Records};
 use super::ros2;
 
-const MIN_RECORD_LIMIT: u64 = 256 * 1024 * 1024;
-const MIN_READ: u64 = 4096;
+const FOOTER_PREFIX: [u8; 9] = [op::FOOTER, 20, 0, 0, 0, 0, 0, 0, 0];
+const FOOTER_LEN: usize = FOOTER_PREFIX.len() + 20 + mcap::MAGIC.len();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelEncoding {
@@ -98,151 +97,136 @@ impl Scan {
     }
 }
 
-pub fn reader(file_len: u64) -> LinearReader {
-    let limit = usize::try_from(file_len.max(MIN_RECORD_LIMIT)).unwrap_or(usize::MAX);
-    LinearReader::new_with_options(LinearReaderOptions::default().with_record_length_limit(limit))
-}
-
-pub fn fill(
-    reader: &mut LinearReader,
-    src: &mut dyn ReadSeek,
-    need: usize,
-    bytes_read: &mut u64,
-    file_len: u64,
-) -> std::io::Result<()> {
-    let need = bounded(need, *bytes_read, file_len);
-    let written = src.read(reader.insert(need))?;
-    *bytes_read = bytes_read.saturating_add(written as u64);
-    reader.notify_read(written);
-    Ok(())
-}
-
-fn bounded(need: usize, pos: u64, file_len: u64) -> usize {
-    let left = file_len.saturating_sub(pos).max(MIN_READ);
-    need.min(usize::try_from(left).unwrap_or(usize::MAX))
-}
-
 pub fn scan(src: &mut dyn ReadSeek, file_len: u64, ctl: &ParseCtl) -> Result<Scan, ParseError> {
-    if let Some(scan) = scan_summary(src, file_len)? {
+    if let Some(scan) = scan_summary(src, file_len, ctl)? {
         return Ok(scan);
     }
-    src.seek(SeekFrom::Start(0))?;
-    scan_records(src, file_len, ctl)
+    let found = collect(Records::from_start(src, file_len)?, ctl)?;
+    Ok(found.into_scan(|counted, _| Some(counted)))
 }
 
-fn scan_summary(src: &mut dyn ReadSeek, file_len: u64) -> Result<Option<Scan>, ParseError> {
-    let mut reader =
-        SummaryReader::new_with_options(SummaryReaderOptions::default().with_file_size(file_len));
-    while let Some(event) = reader.next_event() {
-        match event {
-            Ok(SummaryReadEvent::ReadRequest(need)) => {
-                let need = bounded(need, src.stream_position()?, file_len);
-                let written = src.read(reader.insert(need))?;
-                reader.notify_read(written);
-            }
-            Ok(SummaryReadEvent::SeekRequest(to)) => reader.notify_seeked(src.seek(to)?),
-            Err(_) => return Ok(None),
-        }
-    }
-    let Some(summary) = reader.finish() else {
+fn scan_summary(
+    src: &mut dyn ReadSeek,
+    file_len: u64,
+    ctl: &ParseCtl,
+) -> Result<Option<Scan>, ParseError> {
+    let Some(footer_at) = file_len.checked_sub(FOOTER_LEN as u64) else {
         return Ok(None);
     };
-    let Some(stats) = &summary.stats else {
+    src.seek(SeekFrom::Start(footer_at))?;
+    let mut footer = [0; FOOTER_LEN];
+    match src.read_exact(&mut footer) {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        read => read?,
+    }
+    let Some(record) = footer
+        .strip_prefix(&FOOTER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(mcap::MAGIC))
+    else {
         return Ok(None);
     };
-    if summary.channels.len() != stats.channel_count as usize {
+    let Ok(Record::Footer(footer)) = records::parse(op::FOOTER, record) else {
+        return Ok(None);
+    };
+    if footer.summary_start == 0 || footer.summary_start >= footer_at {
         return Ok(None);
     }
-    let counted = !stats.channel_message_counts.is_empty() || stats.message_count == 0;
-    let channels = summary
-        .channels
-        .values()
-        .map(|channel| {
-            let messages = counted.then(|| {
-                stats
-                    .channel_message_counts
-                    .get(&channel.id)
-                    .copied()
-                    .unwrap_or(0)
-            });
-            let schema = channel.schema.as_ref().map(|schema| ScannedSchema {
-                name: schema.name.clone(),
-                encoding: schema.encoding.clone(),
-                data: schema.data.to_vec(),
-            });
-            (
-                channel.id,
-                ScannedChannel {
-                    topic: channel.topic.clone(),
-                    message_encoding: channel.message_encoding.clone(),
-                    schema,
-                    messages,
-                },
-            )
-        })
-        .collect();
-    Ok(Some(Scan { channels }))
+    let found = collect(Records::at(src, footer.summary_start, file_len)?, ctl)?;
+    let Some(stats) = found.stats.as_ref().filter(|_| !found.damaged) else {
+        return Ok(None);
+    };
+    let complete = found.channels.len() == stats.channel_count as usize
+        && found
+            .channels
+            .values()
+            .all(|(c, _)| c.schema_id == 0 || found.schemas.contains_key(&c.schema_id));
+    if !complete {
+        return Ok(None);
+    }
+    let counts = stats.channel_message_counts.clone();
+    let counted = !counts.is_empty() || stats.message_count == 0;
+    Ok(Some(found.into_scan(|_, id| {
+        counted.then(|| counts.get(&id).copied().unwrap_or(0))
+    })))
 }
 
-fn scan_records(src: &mut dyn ReadSeek, file_len: u64, ctl: &ParseCtl) -> Result<Scan, ParseError> {
-    let mut reader = reader(file_len);
-    let mut schemas: BTreeMap<u16, ScannedSchema> = BTreeMap::new();
-    let mut channels: BTreeMap<u16, (mcap::records::Channel, u64)> = BTreeMap::new();
+#[derive(Default)]
+struct Found {
+    schemas: BTreeMap<u16, ScannedSchema>,
+    channels: BTreeMap<u16, (mcap::records::Channel, u64)>,
+    stats: Option<mcap::records::Statistics>,
+    damaged: bool,
+}
+
+impl Found {
+    fn into_scan(self, messages: impl Fn(u64, u16) -> Option<u64>) -> Scan {
+        let channels = self
+            .channels
+            .into_iter()
+            .map(|(id, (channel, counted))| {
+                (
+                    id,
+                    ScannedChannel {
+                        schema: self.schemas.get(&channel.schema_id).cloned(),
+                        topic: channel.topic,
+                        message_encoding: channel.message_encoding,
+                        messages: messages(counted, id),
+                    },
+                )
+            })
+            .collect();
+        Scan { channels }
+    }
+}
+
+fn collect(mut records: Records<'_>, ctl: &ParseCtl) -> Result<Found, ParseError> {
+    let mut found = Found::default();
     let mut index = 0u64;
-    let mut bytes_read = 0u64;
-    while let Some(event) = reader.next_event() {
+    while let Some(next) = records.next() {
         if ctl.cancelled_at(index) {
             return Err(ParseError::Cancelled);
         }
-        match event {
-            Ok(LinearReadEvent::ReadRequest(need)) => {
-                fill(&mut reader, src, need, &mut bytes_read, file_len)?;
+        let (opcode, data) = match next {
+            Ok(record) => record,
+            Err(ReadError::Io(error)) => return Err(error.into()),
+            Err(ReadError::Format(_)) => {
+                found.damaged = true;
+                break;
             }
-            Ok(LinearReadEvent::Record { opcode, data }) => match opcode {
-                op::MESSAGE => {
-                    index += 1;
-                    if let Some(id) = data.first_chunk::<2>()
-                        && let Some((_, count)) = channels.get_mut(&u16::from_le_bytes(*id))
-                    {
-                        *count += 1;
-                    }
+        };
+        match opcode {
+            op::MESSAGE => {
+                index += 1;
+                if let Some(id) = data.first_chunk::<2>()
+                    && let Some((_, count)) = found.channels.get_mut(&u16::from_le_bytes(*id))
+                {
+                    *count += 1;
                 }
-                op::SCHEMA | op::CHANNEL => match mcap::parse_record(opcode, data) {
-                    Ok(Record::Schema { header, data }) => {
-                        schemas.insert(
-                            header.id,
-                            ScannedSchema {
-                                name: header.name,
-                                encoding: header.encoding,
-                                data: data.into_owned(),
-                            },
-                        );
-                    }
-                    Ok(Record::Channel(channel)) => {
-                        channels.entry(channel.id).or_insert((channel, 0));
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
-                },
-                op::DATA_END => break,
-                _ => {}
+            }
+            op::SCHEMA | op::CHANNEL | op::STATISTICS => match records::parse(opcode, data) {
+                Ok(Record::Schema { header, data }) => {
+                    found.schemas.insert(
+                        header.id,
+                        ScannedSchema {
+                            name: header.name,
+                            encoding: header.encoding,
+                            data: data.into_owned(),
+                        },
+                    );
+                }
+                Ok(Record::Channel(channel)) => {
+                    found.channels.entry(channel.id).or_insert((channel, 0));
+                }
+                Ok(Record::Statistics(stats)) => found.stats = Some(stats),
+                Ok(_) => {}
+                Err(_) => {
+                    found.damaged = true;
+                    break;
+                }
             },
-            Err(_) => break,
+            op::DATA_END => break,
+            _ => {}
         }
     }
-    let channels = channels
-        .into_iter()
-        .map(|(id, (channel, messages))| {
-            (
-                id,
-                ScannedChannel {
-                    schema: schemas.get(&channel.schema_id).cloned(),
-                    topic: channel.topic,
-                    message_encoding: channel.message_encoding,
-                    messages: Some(messages),
-                },
-            )
-        })
-        .collect();
-    Ok(Scan { channels })
+    Ok(found)
 }
