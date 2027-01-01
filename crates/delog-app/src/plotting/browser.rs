@@ -35,6 +35,7 @@ pub struct TopicNode {
     pub id: TopicId,
     pub name: String,
     pub rows: u64,
+    pub is_image: bool,
     pub fields: Vec<FieldNode>,
     search_path: String,
 }
@@ -262,6 +263,7 @@ impl BrowserModel {
                     id: topic_id,
                     name: topic.entry.name.clone(),
                     rows,
+                    is_image: crate::imaging::live_images(snapshot, topic_id).is_some(),
                     fields,
                     search_path: topic_search_path,
                 });
@@ -365,6 +367,20 @@ impl Selection {
     }
 }
 
+pub const MAIN_WINDOW: u64 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopicDrag {
+    pub origin: u64,
+    pub topic: TopicId,
+}
+
+impl TopicDrag {
+    pub fn accepted_by(self, window: u64) -> Option<TopicId> {
+        (self.origin == window && window == MAIN_WINDOW).then_some(self.topic)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDrag {
     pub origin: u64,
@@ -454,6 +470,7 @@ pub struct BrowserResponse {
     pub inspect_field_metadata: Option<FieldId>,
     pub inspect_field_stats: Option<FieldId>,
     pub generate_markers: Option<FieldId>,
+    pub open_image: Option<TopicId>,
     pub collapse_requested: bool,
 }
 
@@ -633,6 +650,8 @@ pub fn ui(
     let mut inspect_field_metadata = None;
     let mut inspect_field_stats = None;
     let mut generate_markers = None;
+    let mut open_image = None;
+    let mut toggled = Vec::new();
     let tree_id = if filtering {
         salt.with("browser_tree_filtered")
     } else {
@@ -740,11 +759,21 @@ pub fn ui(
 
                         for visible_topic in &visible_source.topics {
                             let topic = &source.topics[visible_topic.topic];
+                            let openable = topic.is_image && origin == MAIN_WINDOW;
                             let topic_open = builder.node(
                                 egui_ltreeview::NodeBuilder::dir(BrowserNode::Topic(topic.id.0))
                                     .default_open(false)
+                                    .activatable(openable)
                                     .label_ui(|ui| {
-                                        ui.add(egui::Label::new(&topic.name).selectable(false));
+                                        if let Some(label) = topic_label(ui, salt, topic, openable)
+                                        {
+                                            if label.clicked() {
+                                                toggled.push(BrowserNode::Topic(topic.id.0));
+                                            }
+                                            if label.double_clicked() {
+                                                open_image = Some(topic.id);
+                                            }
+                                        }
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -808,16 +837,23 @@ pub fn ui(
                     }
                 });
             for action in tree_actions {
-                let egui_ltreeview::Action::SetSelected(clicked) = action else {
+                match action {
+                    egui_ltreeview::Action::SetSelected(clicked) => toggled.extend(clicked),
+                    egui_ltreeview::Action::Activate(activated) => {
+                        open_image = activated.selected.iter().find_map(|node| match node {
+                            BrowserNode::Topic(id) => Some(TopicId(*id)),
+                            _ => None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            for node in toggled {
+                let Some(default_open) = default_openness(node) else {
                     continue;
                 };
-                for node in clicked {
-                    let Some(default_open) = default_openness(node) else {
-                        continue;
-                    };
-                    let open = open_nodes.get(&node).copied().unwrap_or(default_open);
-                    open_nodes.insert(node, !open);
-                }
+                let open = open_nodes.get(&node).copied().unwrap_or(default_open);
+                open_nodes.insert(node, !open);
             }
             state.set_selected(Vec::new());
             state.store(ui, tree_id);
@@ -837,6 +873,7 @@ pub fn ui(
     response.inspect_field_metadata = inspect_field_metadata;
     response.inspect_field_stats = inspect_field_stats;
     response.generate_markers = generate_markers;
+    response.open_image = open_image;
     response
 }
 
@@ -1141,6 +1178,36 @@ fn current_select_modifier(ui: &egui::Ui) -> SelectMod {
     }
 }
 
+fn topic_label(
+    ui: &mut egui::Ui,
+    salt: egui::Id,
+    topic: &TopicNode,
+    openable: bool,
+) -> Option<egui::Response> {
+    let label = |ui: &mut egui::Ui| {
+        if topic.is_image {
+            let icon = egui::Image::new(crate::ui::icons::image())
+                .fit_to_exact_size(egui::Vec2::splat(ui.spacing().icon_width))
+                .tint(ui.visuals().text_color());
+            ui.add(icon);
+        }
+        ui.add(egui::Label::new(&topic.name).selectable(false));
+    };
+    if !openable {
+        label(ui);
+        return None;
+    }
+    let payload = TopicDrag {
+        origin: MAIN_WINDOW,
+        topic: topic.id,
+    };
+    let id = salt.with(("topic-drag", topic.id.0));
+    let response = drag_source_with_click(ui, id, payload, &topic.name, |ui| {
+        ui.horizontal(label);
+    });
+    Some(response.on_hover_text("Double-click or drag to open the image"))
+}
+
 /// Like `Ui::dnd_drag_source`, but senses clicks too: egui's built-in drag
 /// source senses drag only, which fights any clickable widget inside it.
 fn drag_source_with_click<Payload: std::any::Any + Send + Sync>(
@@ -1225,6 +1292,7 @@ mod tests {
                     id: TopicId(((s * topics) + t) as u32),
                     name: format!("TOPIC{t:03}"),
                     rows: 10_000,
+                    is_image: false,
                     fields: Vec::new(),
                     search_path: format!("flight_{s}.bin.topic{t:03}"),
                 };
@@ -2731,5 +2799,183 @@ mod tests {
         assert_eq!(drag.accepted_by(2), Some(&[FieldId(1), FieldId(2)][..]));
         assert_eq!(drag.accepted_by(0), None);
         assert_eq!(drag.accepted_by(3), None);
+    }
+
+    #[test]
+    fn only_image_topics_are_marked_as_images() {
+        use delog_core::identity::SourceMetadata;
+        use delog_core::images::{FrameFormat, FrameRef, ImageTopic};
+
+        let mut identity = IdentityRegistry::new();
+        let source = identity.add_source("flight");
+        let stores = ["cam", "imu"].map(|name| {
+            let topic = identity.add_topic(source, name).unwrap();
+            let schema = TopicSchema::new(name, Vec::<FieldSchema>::new()).unwrap();
+            (topic, Arc::new(TopicStore::new(Arc::new(schema))))
+        });
+        identity.set_source_metadata(
+            source,
+            SourceMetadata {
+                images: vec![ImageTopic {
+                    topic: "cam".into(),
+                    formats: vec![FrameFormat::Compressed].into(),
+                    frames: vec![FrameRef {
+                        time_us: 0,
+                        chunk_start: None,
+                        offset: 0,
+                        len: 1,
+                        format: 0,
+                    }]
+                    .into(),
+                }],
+                ..SourceMetadata::default()
+            },
+        );
+        let snapshot = StoreSnapshot::from_registry(&identity, stores, 0).unwrap();
+        let model = BrowserModel::from_snapshot(&snapshot);
+        let marks: Vec<_> = model.sources[0]
+            .topics
+            .iter()
+            .map(|t| (t.name.as_str(), t.is_image))
+            .collect();
+        assert_eq!(marks, [("cam", true), ("imu", false)]);
+    }
+
+    struct TopicRow {
+        ctx: egui::Context,
+        model: BrowserModel,
+        origin: u64,
+        clock: f64,
+        filter: BrowserFilterCache,
+        selection: Selection,
+    }
+
+    impl TopicRow {
+        fn new(is_image: bool, origin: u64) -> Self {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            crate::ui::theme::ThemeChoice::CatppuccinMocha.apply(&ctx);
+            let mut model = synth_model(1, 1, 3);
+            model.sources[0].topics[0].is_image = is_image;
+            Self {
+                ctx,
+                model,
+                origin,
+                clock: 0.0,
+                filter: BrowserFilterCache::default(),
+                selection: Selection::default(),
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> (BrowserResponse, egui::FullOutput) {
+            self.clock += 0.05;
+            let input = egui::RawInput {
+                time: Some(self.clock),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut response = BrowserResponse::default();
+            let output = self.ctx.clone().run_ui(input, |ui| {
+                response = super::ui(
+                    ui,
+                    egui::Id::new("topic-row"),
+                    self.origin,
+                    1,
+                    &self.model,
+                    &mut String::new(),
+                    &mut self.filter,
+                    &mut self.selection,
+                    &mut None,
+                );
+            });
+            (response, output)
+        }
+
+        fn label(&mut self) -> egui::Pos2 {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            let (_, output) = self.frame(vec![]);
+            find_text_rect_in(&output, "TOPIC000").unwrap().center()
+        }
+
+        fn button(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        }
+
+        fn click(&mut self, pos: egui::Pos2) -> Option<TopicId> {
+            let down = self.frame(Self::button(pos, true)).0.open_image;
+            let up = self.frame(Self::button(pos, false)).0.open_image;
+            down.or(up).or(self.frame(vec![]).0.open_image)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.clock += 1.0;
+            self.frame(vec![]);
+            self.clock += 1.0;
+            find_text_rect_in(&self.frame(vec![]).1, "field_00").is_some()
+        }
+    }
+
+    #[test]
+    fn double_clicking_an_image_topic_opens_it_from_the_main_window_only() {
+        for (is_image, origin, opens) in [
+            (true, MAIN_WINDOW, true),
+            (true, 4, false),
+            (false, 0, false),
+        ] {
+            let mut row = TopicRow::new(is_image, origin);
+            let pos = row.label();
+            assert_eq!(row.click(pos), None, "one click never opens");
+            assert_eq!(row.click(pos).is_some(), opens, "{is_image} {origin}");
+
+            let mut row = TopicRow::new(is_image, origin);
+            let pos = row.label();
+            assert!(!row.is_open());
+            row.click(pos);
+            assert!(row.is_open(), "one click still unfolds the topic");
+        }
+    }
+
+    #[test]
+    fn dragging_an_image_topic_carries_it_from_the_main_window_only() {
+        for (is_image, origin, drags) in [
+            (true, MAIN_WINDOW, true),
+            (true, 4, false),
+            (false, 0, false),
+        ] {
+            let mut row = TopicRow::new(is_image, origin);
+            let pos = row.label();
+            row.frame(TopicRow::button(pos, true));
+            for step in 1..5 {
+                let to = pos + egui::vec2(step as f32 * 10.0, 0.0);
+                row.frame(vec![egui::Event::PointerMoved(to)]);
+            }
+            let carried = egui::DragAndDrop::payload::<TopicDrag>(&row.ctx).map(|drag| *drag);
+            let topic = row.model.sources[0].topics[0].id;
+            assert_eq!(carried, drags.then_some(TopicDrag { origin, topic }));
+        }
+    }
+
+    #[test]
+    fn an_image_topic_is_accepted_only_by_the_main_window_it_came_from() {
+        let topic = TopicId(3);
+        let drag = |origin| TopicDrag { origin, topic };
+        assert_eq!(drag(MAIN_WINDOW).accepted_by(MAIN_WINDOW), Some(topic));
+        assert_eq!(drag(MAIN_WINDOW).accepted_by(2), None);
+        assert_eq!(drag(2).accepted_by(2), None);
+        assert_eq!(drag(2).accepted_by(MAIN_WINDOW), None);
     }
 }

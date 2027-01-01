@@ -32,7 +32,7 @@ use crate::scene3d::vehicle;
 use crate::ui::components;
 use crate::ui::dialog;
 
-use self::image_pane::ImagePane;
+use self::image_pane::{ImagePane, TopicDrop};
 
 pub type TileTree = egui_tiles::Tree<Pane>;
 
@@ -356,6 +356,11 @@ impl Workspace {
     }
 
     pub fn add_trace_to_first_plot(&mut self, field: FieldId) -> bool {
+        if self.plot_panes().next().is_none()
+            && let Some(root) = self.tree.root()
+        {
+            self.split_plot_at(root, SplitDirection::Horizontal, true);
+        }
         self.plot_panes_mut()
             .next()
             .is_some_and(|pane| pane.add_trace(field))
@@ -526,6 +531,32 @@ impl Workspace {
             self.tree.root = Some(pane);
         }
         self.focused = Some(pane);
+    }
+
+    pub fn show_image(&mut self, topic: TopicId, name: &str) {
+        let open = self.tree.tiles.iter().find_map(|(id, tile)| match tile {
+            egui_tiles::Tile::Pane(Pane::Image(pane)) if pane.topic == Some(topic) => Some(*id),
+            _ => None,
+        });
+        match open {
+            Some(tile) => {
+                self.tree.make_active(|id, _| id == tile);
+                self.focused = Some(tile);
+            }
+            None => self.open_image(topic, name, None),
+        }
+    }
+
+    pub fn drop_image(&mut self, drop: TopicDrop, name: &str) {
+        let TopicDrop { tile, edge, topic } = drop;
+        if edge.is_none()
+            && let Some(egui_tiles::Tile::Pane(Pane::Image(pane))) = self.tree.tiles.get_mut(tile)
+        {
+            pane.replace(topic, name);
+            self.focused = Some(tile);
+            return;
+        }
+        self.open_image(topic, name, Some((tile, edge.unwrap_or(DropEdge::Right))));
     }
 
     pub fn focused_image(&self) -> Option<TopicId> {
@@ -898,6 +929,7 @@ pub struct WorkspaceActions {
     pub scrub_to: Option<i64>,
     pub image: Option<WorkspaceImageAction>,
     pub logs: Vec<crate::ui::logging::PendingLog>,
+    pub topic_drop: Option<TopicDrop>,
     /// Manual X-view change (pan/zoom/reset); unlocks live-tail mode.
     pub view_changed: bool,
     pub view_moved: bool,
@@ -977,11 +1009,15 @@ impl egui_tiles::Behavior<Pane> for Behavior<'_> {
         // layout/tab/drag cost; `Σ pane_ui − Σ pane_total` is our per-pane
         // wrapper.
         let _pane_ui = self.services.metrics.scope("pane_ui");
-        match pane {
-            Pane::Plot(pane) => self.plot_ui(ui, tile_id, pane),
-            Pane::Scene3D(pane) => self.scene_ui(ui, tile_id, pane),
-            Pane::Image(pane) => self.image_ui(ui, tile_id, pane),
-        }
+        let window = self.services.window.0;
+        let (response, dropped) =
+            image_pane::topic_drop_zone(ui, window, tile_id, |ui| match pane {
+                Pane::Plot(pane) => self.plot_ui(ui, tile_id, pane),
+                Pane::Scene3D(pane) => self.scene_ui(ui, tile_id, pane),
+                Pane::Image(pane) => self.image_ui(ui, tile_id, pane),
+            });
+        self.actions.topic_drop = self.actions.topic_drop.or(dropped);
+        response
     }
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {

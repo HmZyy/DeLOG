@@ -256,6 +256,11 @@ impl DelogApp {
                     if actions.export_kml {
                         self.spawn_export_kml_dialog(ui.ctx(), snapshot);
                     }
+                    if let Some(drop) = actions.topic_drop
+                        && let Some(topic) = snapshot.topic(drop.topic)
+                    {
+                        workspace.drop_image(drop, &topic.entry.name);
+                    }
                     for log in actions.logs {
                         self.push_log(log);
                     }

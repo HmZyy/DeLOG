@@ -6,9 +6,10 @@ use delog_core::snapshot::StoreSnapshot;
 use delog_parsers::mcap::FrameError;
 use egui::{Pos2, Rect, Vec2};
 
-use super::Behavior;
+use super::{Behavior, DropEdge};
 use crate::imaging::live_images;
 use crate::imaging::loader::{FrameJob, FrameKey, FrameResult};
+use crate::plotting::browser::TopicDrag;
 use crate::ui::logging::{LogLevel, PendingLog};
 use crate::ui::{components, icons};
 
@@ -67,6 +68,12 @@ impl ImagePane {
             error: None,
             logged: None,
         }
+    }
+
+    pub fn replace(&mut self, topic: TopicId, name: &str) {
+        let id = self.id;
+        *self = Self::new(Some(topic), name);
+        self.id = id;
     }
 
     fn place(&self, area: Rect, size: [u32; 2]) -> Rect {
@@ -187,6 +194,51 @@ impl ImagePane {
             if self.loading { "   loading" } else { "" }
         ))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TopicDrop {
+    pub tile: egui_tiles::TileId,
+    pub edge: Option<DropEdge>,
+    pub topic: TopicId,
+}
+
+pub(super) fn topic_drop_zone<R>(
+    ui: &mut egui::Ui,
+    window: u64,
+    tile: egui_tiles::TileId,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (R, Option<TopicDrop>) {
+    let rect = ui.available_rect_before_wrap();
+    let accepted = egui::DragAndDrop::payload::<TopicDrag>(ui.ctx())
+        .and_then(|drag| drag.accepted_by(window))
+        .filter(|_| ui.rect_contains_pointer(rect));
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let (Some(topic), Some(pointer)) = (accepted, pointer) else {
+        return (add_contents(ui), None);
+    };
+    let edge = DropEdge::from_pos(rect, pointer);
+    let released = ui.input(|i| i.pointer.any_released());
+    if released {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+    }
+    let contents = add_contents(ui);
+    if released {
+        return (contents, Some(TopicDrop { tile, edge, topic }));
+    }
+    let (left, right) = rect.split_left_right_at_fraction(0.5);
+    let (top, bottom) = rect.split_top_bottom_at_fraction(0.5);
+    let landing = match edge {
+        Some(DropEdge::Left) => left,
+        Some(DropEdge::Right) => right,
+        Some(DropEdge::Top) => top,
+        Some(DropEdge::Bottom) => bottom,
+        None => rect,
+    };
+    let stroke = ui.visuals().selection.stroke;
+    let kind = egui::StrokeKind::Inside;
+    ui.painter().rect_stroke(landing, 2.0, stroke, kind);
+    (contents, None)
 }
 
 pub fn image_step_target(

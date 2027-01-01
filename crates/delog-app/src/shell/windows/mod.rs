@@ -15,7 +15,7 @@ pub const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 400.0];
 pub struct WindowId(pub u64);
 
 impl WindowId {
-    pub const MAIN: Self = Self(0);
+    pub const MAIN: Self = Self(browser::MAIN_WINDOW);
 
     pub fn is_main(self) -> bool {
         self == Self::MAIN

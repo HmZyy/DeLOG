@@ -3045,6 +3045,11 @@ impl DelogApp {
         if let Some((source, offset_us)) = response.offset_change {
             self.session.set_source_offset(source, offset_us);
         }
+        if let Some(id) = response.open_image
+            && let Some(topic) = snapshot.topic(id)
+        {
+            self.workspace.show_image(id, &topic.entry.name);
+        }
         if let Some(source) = response.remove_source {
             self.close_source(source);
         }
