@@ -1,4 +1,4 @@
-use delog_parsers::{CSV_DELIMITERS, CsvTimeUnit, parse_timestamp_us};
+use delog_parsers::{CSV_DELIMITERS, CsvPreview, CsvTimeUnit, parse_timestamp_us};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -18,7 +18,7 @@ const UNITS: [(CsvTimeUnit, &str); 4] = [
     (CsvTimeUnit::Nanoseconds, "ns"),
 ];
 const EPOCH_FLOOR_US: i64 = 100_000_000_000_000;
-const SLOW_INTERVAL_US: i64 = 3_600_000_000;
+const SLOW_INTERVAL_US: f64 = 3_600_000_000.0;
 const FAST_RATE_HZ: f64 = 100_000.0;
 const MIN_COLUMN_WIDTH: f32 = 72.0;
 const MAX_COLUMN_WIDTH: f32 = 220.0;
@@ -47,7 +47,30 @@ impl TimeCheck {
     }
 }
 
-pub fn time_check(samples: &[String], choice: CsvTimeChoice, unit: CsvTimeUnit) -> TimeCheck {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TimeHints {
+    pub declared_unit: Option<CsvTimeUnit>,
+    pub interval: Option<f64>,
+}
+
+impl TimeHints {
+    pub fn of(preview: &CsvPreview, index: usize) -> Self {
+        let suggested = preview.suggested_time().map(|(index, _)| index);
+        Self {
+            declared_unit: preview.declared_unit(index),
+            interval: preview
+                .sample_interval()
+                .filter(|_| suggested == Some(index)),
+        }
+    }
+}
+
+pub fn time_check(
+    samples: &[String],
+    choice: CsvTimeChoice,
+    unit: CsvTimeUnit,
+    hints: TimeHints,
+) -> TimeCheck {
     if choice == CsvTimeChoice::RowNumber {
         return TimeCheck::new(CheckTone::Ok, "1 row = 1 s");
     }
@@ -55,9 +78,7 @@ pub fn time_check(samples: &[String], choice: CsvTimeChoice, unit: CsvTimeUnit) 
         .iter()
         .filter_map(|sample| parse_timestamp_us(sample.as_bytes(), unit))
         .collect();
-    let (Some(&first), Some(&min), Some(&max)) =
-        (times.first(), times.iter().min(), times.iter().max())
-    else {
+    let Some(&first) = times.first() else {
         return TimeCheck::new(
             CheckTone::Bad,
             "No readable times in the sample rows — check the column and unit; rows without a time are skipped",
@@ -68,24 +89,36 @@ pub fn time_check(samples: &[String], choice: CsvTimeChoice, unit: CsvTimeUnit) 
         let start = if epoch {
             format_utc(first)
         } else {
-            duration(first)
+            duration(first as f64)
         };
         return TimeCheck::new(CheckTone::Ok, format!("Starts at {start}"));
     }
-    let mut steps: Vec<i64> = times
+    let exact: Vec<f64> = if epoch {
+        times.iter().map(|time| (time - first) as f64).collect()
+    } else {
+        samples
+            .iter()
+            .filter_map(|sample| sample.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .map(|value| value * unit.micros_per_unit())
+            .collect()
+    };
+    let mut steps: Vec<f64> = exact
         .windows(2)
         .map(|pair| (pair[1] - pair[0]).abs())
-        .filter(|step| *step > 0)
+        .filter(|step| *step > 0.0)
         .collect();
-    if steps.is_empty() {
+    steps.sort_unstable_by(f64::total_cmp);
+    let header_interval = hints.interval.map(|step| step * unit.micros_per_unit());
+    let Some(interval) = header_interval.or_else(|| steps.get(steps.len() / 2).copied()) else {
         return TimeCheck::new(
             CheckTone::Warn,
             "The sample rows all share one time — is the unit right?",
         );
-    }
-    steps.sort_unstable();
-    let interval = steps[steps.len() / 2];
-    let rate = 1e6 / interval as f64;
+    };
+    let span = exact.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - exact.iter().copied().fold(f64::INFINITY, f64::min);
+    let rate = 1e6 / interval;
     let mut parts = Vec::new();
     if epoch {
         parts.push(format!("Starts {}", format_utc(first)));
@@ -95,23 +128,31 @@ pub fn time_check(samples: &[String], choice: CsvTimeChoice, unit: CsvTimeUnit) 
     }
     parts.push(frequency(rate));
     if !epoch {
-        parts.push(format!("{} rows span {}", times.len(), duration(max - min)));
+        parts.push(format!("{} rows span {}", times.len(), duration(span)));
     }
     let text = parts.join(" · ");
-    if interval >= SLOW_INTERVAL_US || rate > FAST_RATE_HZ {
+    let confirmed = hints.declared_unit == Some(unit);
+    if confirmed && interval < 1.0 {
+        TimeCheck::new(
+            CheckTone::Warn,
+            format!("{text} - finer than the 1 µs time resolution, so some samples share a time"),
+        )
+    } else if !confirmed && (interval >= SLOW_INTERVAL_US || rate > FAST_RATE_HZ) {
         TimeCheck::new(CheckTone::Warn, format!("{text} — is the unit right?"))
     } else {
         TimeCheck::new(CheckTone::Ok, text)
     }
 }
 
-fn duration(us: i64) -> String {
-    if us == 0 {
+fn duration(us: f64) -> String {
+    if us == 0.0 {
         return "0 s".to_owned();
     }
-    let sign = if us < 0 { "-" } else { "" };
-    let abs = us.unsigned_abs() as f64;
-    let (value, unit) = if abs < 1e3 {
+    let sign = if us < 0.0 { "-" } else { "" };
+    let abs = us.abs();
+    let (value, unit) = if abs < 0.9995 {
+        (abs * 1e3, "ns")
+    } else if abs < 1e3 {
         (abs, "µs")
     } else if abs < 1e6 {
         (abs / 1e3, "ms")
@@ -208,7 +249,11 @@ fn draft_check(draft: &CsvImportDraft) -> Option<TimeCheck> {
             .collect(),
         CsvTimeChoice::RowNumber => Vec::new(),
     };
-    Some(time_check(&samples, choice, draft.unit))
+    let hints = match choice {
+        CsvTimeChoice::Column(index) => TimeHints::of(&draft.preview, index),
+        CsvTimeChoice::RowNumber => TimeHints::default(),
+    };
+    Some(time_check(&samples, choice, draft.unit, hints))
 }
 
 fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {

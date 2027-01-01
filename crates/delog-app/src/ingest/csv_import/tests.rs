@@ -201,14 +201,19 @@ fn a_new_batch_after_the_queue_drains_restarts_the_count() {
 
 mod dialog {
     use super::*;
-    use crate::ingest::csv_import::dialog::{CheckTone, TimeCheck, time_check};
+    use crate::ingest::csv_import::dialog::{CheckTone, TimeCheck, TimeHints, time_check};
 
     fn cells(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| (*v).to_owned()).collect()
     }
 
     fn check(values: &[&str], unit: CsvTimeUnit) -> TimeCheck {
-        time_check(&cells(values), CsvTimeChoice::Column(0), unit)
+        time_check(
+            &cells(values),
+            CsvTimeChoice::Column(0),
+            unit,
+            TimeHints::default(),
+        )
     }
 
     fn press(key: egui::Key) -> egui::RawInput {
@@ -306,9 +311,81 @@ mod dialog {
         assert_eq!(check.text, "Starts at 2.5 s");
     }
 
+    const FINE: &str = "finer than the 1 µs time resolution, so some samples share a time";
+
+    fn hinted(values: &[&str], interval: Option<f64>) -> TimeCheck {
+        time_check(
+            &cells(values),
+            CsvTimeChoice::Column(0),
+            CsvTimeUnit::Seconds,
+            TimeHints {
+                declared_unit: Some(CsvTimeUnit::Seconds),
+                interval,
+            },
+        )
+    }
+
+    #[test]
+    fn a_sub_microsecond_rate_is_shown_as_it_is() {
+        let values = [
+            "8.800000e-01",
+            "8.800002e-01",
+            "8.800004e-01",
+            "8.800006e-01",
+            "8.800008e-01",
+        ];
+        let check = hinted(&values, None);
+        assert_eq!(
+            check.text,
+            format!("Every 200 ns · 5 MHz · 5 rows span 800 ns - {FINE}")
+        );
+        assert_eq!(check.tone, CheckTone::Warn);
+    }
+
+    #[test]
+    fn the_header_interval_wins_over_rounded_times() {
+        let check = hinted(&["5.879999", "5.879999", "5.880000"], Some(2e-7));
+        assert!(
+            check.text.starts_with("Every 200 ns · 5 MHz"),
+            "{}",
+            check.text
+        );
+        let check = hinted(&["5.88", "5.88"], Some(2e-7));
+        assert!(
+            check.text.starts_with("Every 200 ns · 5 MHz"),
+            "{}",
+            check.text
+        );
+    }
+
+    #[test]
+    fn a_fast_rate_is_not_questioned_when_the_header_names_the_unit() {
+        let check = hinted(&["0.000000", "0.000002", "0.000004"], None);
+        assert_eq!(check.tone, CheckTone::Ok);
+        assert_eq!(check.text, "Every 2 µs · 500 kHz · 3 rows span 4 µs");
+    }
+
+    #[test]
+    fn the_dialog_reads_its_hints_from_the_header() {
+        let mut queue = queue_with(&[(
+            "a",
+            b"Time(s),CH1A,t0 = 8.8e-01, tInc = 2.000000e-07,\n5.879999,1,,\n5.879999,2,,\n",
+        )]);
+        let hints = TimeHints::of(&queue.current_mut().unwrap().preview, 0);
+        assert_eq!(hints.interval, Some(2e-7));
+        assert_eq!(hints.declared_unit, Some(CsvTimeUnit::Seconds));
+        let hints = TimeHints::of(&queue.current_mut().unwrap().preview, 1);
+        assert_eq!(hints.interval, None);
+    }
+
     #[test]
     fn row_numbers_count_seconds() {
-        let check = time_check(&[], CsvTimeChoice::RowNumber, CsvTimeUnit::Seconds);
+        let check = time_check(
+            &[],
+            CsvTimeChoice::RowNumber,
+            CsvTimeUnit::Seconds,
+            TimeHints::default(),
+        );
         assert_eq!(check.tone, CheckTone::Ok);
         assert_eq!(check.text, "1 row = 1 s");
     }
