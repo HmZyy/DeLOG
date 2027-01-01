@@ -80,7 +80,7 @@ impl PreparedYRange {
     }
 
     pub fn padded(self) -> Self {
-        let Some((min, max)) = padded_relative_range(self.min, self.max) else {
+        let Some((min, max)) = padded_relative_range(self.origin, self.min, self.max) else {
             return Self {
                 origin: 0.0,
                 min: -1.0,
@@ -794,10 +794,13 @@ pub fn visible_y_range(
 }
 
 pub fn padded_y_range(min: f64, max: f64) -> (f64, f64) {
-    padded_relative_range(min, max).unwrap_or((-1.0, 1.0))
+    padded_relative_range(0.0, min, max).unwrap_or((-1.0, 1.0))
 }
 
-fn padded_relative_range(min: f64, max: f64) -> Option<(f64, f64)> {
+const MIN_DRAWABLE_SPAN: f64 = 1e-36;
+const ROUNDING_STEPS: f64 = 8.0;
+
+fn padded_relative_range(origin: f64, min: f64, max: f64) -> Option<(f64, f64)> {
     if !min.is_finite() || !max.is_finite() || max < min {
         return None;
     }
@@ -805,7 +808,8 @@ fn padded_relative_range(min: f64, max: f64) -> Option<(f64, f64)> {
     if !span.is_finite() {
         return None;
     }
-    let padded = if span.abs() <= f64::EPSILON {
+    let magnitude = (origin + min).abs().max((origin + max).abs()).min(1.0);
+    let padded = if span <= (ROUNDING_STEPS * f64::EPSILON * magnitude).max(MIN_DRAWABLE_SPAN) {
         (min - 1.0, max + 1.0)
     } else {
         let pad = span * 0.05;

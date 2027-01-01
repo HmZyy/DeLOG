@@ -818,6 +818,7 @@ fn append_chunk(
             *y_origin = Some(y_abs);
         }
         let y = (y_abs - y_origin.unwrap_or(0.0)) as f32;
+        let y = if y.is_finite() { y } else { f32::NAN };
         xy.push(x);
         xy.push(y);
     }
@@ -1230,6 +1231,28 @@ mod tests {
         assert!(cache.append(&snap2, field, &MetricsRegistry::new()));
         assert_eq!(cache.y_origin(), 0.0);
         assert_eq!(cache.xy[3], 1.0);
+    }
+
+    #[test]
+    fn values_that_cannot_be_drawn_become_gaps() {
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![
+            1.0,
+            f64::INFINITY,
+            1.0e300,
+            f64::NEG_INFINITY,
+            3.0,
+        ]));
+        let times = Int64Array::from(vec![0, 1, 2, 3, 4]);
+        let transform = SampleTransform {
+            offset_us: 0,
+            origin_us: 0,
+            multiplier: 1.0,
+        };
+        let mut xy = Vec::new();
+        append_chunk(&mut xy, &times, &values, transform, 0, &mut None);
+        let y: Vec<f32> = xy.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!((y[0], y[4]), (0.0, 2.0));
+        assert!(y[1..4].iter().all(|value| value.is_nan()), "{y:?}");
     }
 
     #[test]

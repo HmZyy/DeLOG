@@ -40,6 +40,7 @@ delog-parquet-format = { path = "crates/delog-parquet-format" }
 arrow = "59.0.0"
 arrow-ipc = "59.0.0"
 bytes = "1.11.1"
+csv = "1.4.0"
 parquet = "59.0.0"
 
 # GUI / GPU

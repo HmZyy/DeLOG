@@ -852,6 +852,83 @@ impl LogParser for StubProgressParser {
     }
 }
 
+fn temp_csv_path(name: &str, contents: &[u8]) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!("delog-session-test-{name}.csv"));
+    File::create(&path).unwrap().write_all(contents).unwrap();
+    path
+}
+
+#[test]
+fn open_csv_loads_rows_with_the_chosen_time_column() {
+    let path = temp_csv_path("csv-load", b"t_ms,a\n1000,1\n2000,2\n");
+    let mut session = Session::new(egui::Context::default());
+    session.open_csv(
+        path.clone(),
+        delog_parsers::CsvConfig {
+            delimiter: b',',
+            time: delog_parsers::CsvTimeAxis::Column {
+                index: 0,
+                unit: delog_parsers::CsvTimeUnit::Milliseconds,
+            },
+        },
+    );
+    session.join_workers();
+    session.wait_until(|session| {
+        session
+            .snapshot()
+            .topics
+            .iter()
+            .filter_map(|topic| topic.store.as_ref())
+            .any(|store| store.rows == 2)
+    });
+
+    let snapshot = session.snapshot();
+    let store = snapshot
+        .topics
+        .iter()
+        .find_map(|topic| topic.store.as_ref())
+        .expect("CSV creates a topic store");
+    assert_eq!(store.schema.name(), source_label(path.as_path()));
+    assert_eq!(store.schema.fields()[0].name, "a");
+    assert_eq!(store.chunks[0].t.values(), &[1_000_000, 2_000_000]);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn open_csv_on_a_header_only_file_leaves_no_source() {
+    let path = temp_csv_path("csv-header-only", b"t,a\n");
+    let label = source_label(path.as_path());
+    let mut session = Session::new(egui::Context::default());
+    session.open_csv(
+        path.clone(),
+        delog_parsers::CsvConfig {
+            delimiter: b',',
+            time: delog_parsers::CsvTimeAxis::RowNumber,
+        },
+    );
+    session.join_workers();
+    session.wait_until(|s| {
+        s.diagnostic_records()
+            .iter()
+            .any(|record| record.diag.code == "parse-setup")
+    });
+    session.wait_until(|s| {
+        s.snapshot()
+            .sources
+            .iter()
+            .filter(|source| source.entry.label == label)
+            .all(|source| source.entry.removed)
+    });
+    assert!(session.diagnostic_records().iter().any(|record| {
+        record.diag.code == "parse-setup"
+            && record.diag.message == format!("{label}: CSV has no data rows")
+    }));
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn setup_failure_removes_the_provisional_source() {
     let path = temp_path("setup-failure");

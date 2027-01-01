@@ -372,12 +372,42 @@ fn built_in_parser_labels_match_the_file_open_with_menu() {
             ("tlog", "MAVLink"),
             ("parquet", "Parquet"),
             ("mcap", "MCAP"),
+            ("csv", "CSV"),
         ]
     );
     assert_eq!(parser_label("ardupilot-bin"), "ArduPilot");
     assert_eq!(parser_label("ulog"), "PX4");
     assert_eq!(parser_label("tlog"), "MAVLink");
     assert_eq!(parser_label("parquet"), "Parquet");
+    assert_eq!(parser_label("csv"), "CSV");
+}
+
+fn paths(names: &[&str]) -> Vec<std::path::PathBuf> {
+    names.iter().map(std::path::PathBuf::from).collect()
+}
+
+#[test]
+fn csv_extension_routes_to_the_import_queue() {
+    assert_eq!(
+        split_csv_paths(paths(&["a.csv", "b.CSV", "c.ulg"]), None),
+        (paths(&["a.csv", "b.CSV"]), paths(&["c.ulg"]))
+    );
+}
+
+#[test]
+fn open_with_csv_routes_every_file_to_the_import_queue() {
+    assert_eq!(
+        split_csv_paths(paths(&["x.txt", "y"]), Some("csv")),
+        (paths(&["x.txt", "y"]), Vec::new())
+    );
+}
+
+#[test]
+fn open_with_another_parser_never_routes_to_the_import_queue() {
+    assert_eq!(
+        split_csv_paths(paths(&["a.csv"]), Some("ulog")),
+        (Vec::new(), paths(&["a.csv"]))
+    );
 }
 
 fn enabled_presentation(
