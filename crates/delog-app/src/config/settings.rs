@@ -527,12 +527,28 @@ pub enum LiveConnectionMode {
     Serial,
 }
 
-fn default_live_host() -> String {
-    "0.0.0.0".to_owned()
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkEndpointSettings {
+    pub host: String,
+    pub port: u16,
 }
-fn default_live_port() -> u16 {
-    14550
+
+impl NetworkEndpointSettings {
+    pub fn default_udp() -> Self {
+        Self {
+            host: "0.0.0.0".to_owned(),
+            port: 14550,
+        }
+    }
+
+    pub fn default_tcp() -> Self {
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 5760,
+        }
+    }
 }
+
 fn default_live_serial_path() -> String {
     #[cfg(windows)]
     {
@@ -548,29 +564,74 @@ fn default_live_baud() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredLiveConnectionSettings")]
 pub struct LiveConnectionSettings {
-    #[serde(default)]
     pub mode: LiveConnectionMode,
-    #[serde(default = "default_live_host")]
-    pub host: String,
-    #[serde(default = "default_live_port")]
-    pub port: u16,
-    #[serde(default = "default_live_serial_path")]
+    pub udp: NetworkEndpointSettings,
+    pub tcp: NetworkEndpointSettings,
     pub serial_path: String,
-    #[serde(default = "default_live_baud")]
     pub baud: u32,
-    #[serde(default)]
     pub recording_enabled: bool,
-    #[serde(default, alias = "recording_path")]
     pub recording_dir: String,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredLiveConnectionSettings {
+    #[serde(default)]
+    mode: LiveConnectionMode,
+    #[serde(default)]
+    udp: Option<NetworkEndpointSettings>,
+    #[serde(default)]
+    tcp: Option<NetworkEndpointSettings>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default = "default_live_serial_path")]
+    serial_path: String,
+    #[serde(default = "default_live_baud")]
+    baud: u32,
+    #[serde(default)]
+    recording_enabled: bool,
+    #[serde(default, alias = "recording_path")]
+    recording_dir: String,
+}
+
+impl From<StoredLiveConnectionSettings> for LiveConnectionSettings {
+    fn from(stored: StoredLiveConnectionSettings) -> Self {
+        let mut udp = NetworkEndpointSettings::default_udp();
+        let mut tcp = NetworkEndpointSettings::default_tcp();
+        let shared = match stored.mode {
+            LiveConnectionMode::UdpServer => Some(&mut udp),
+            LiveConnectionMode::TcpClient => Some(&mut tcp),
+            LiveConnectionMode::Serial => None,
+        };
+        if let Some(shared) = shared {
+            if let Some(host) = stored.host {
+                shared.host = host;
+            }
+            if let Some(port) = stored.port {
+                shared.port = port;
+            }
+        }
+        Self {
+            mode: stored.mode,
+            udp: stored.udp.unwrap_or(udp),
+            tcp: stored.tcp.unwrap_or(tcp),
+            serial_path: stored.serial_path,
+            baud: stored.baud,
+            recording_enabled: stored.recording_enabled,
+            recording_dir: stored.recording_dir,
+        }
+    }
 }
 
 impl Default for LiveConnectionSettings {
     fn default() -> Self {
         Self {
             mode: LiveConnectionMode::UdpServer,
-            host: default_live_host(),
-            port: default_live_port(),
+            udp: NetworkEndpointSettings::default_udp(),
+            tcp: NetworkEndpointSettings::default_tcp(),
             serial_path: default_live_serial_path(),
             baud: default_live_baud(),
             recording_enabled: false,
@@ -1932,8 +1993,14 @@ mod tests {
         let settings = AppSettings {
             live_connection: LiveConnectionSettings {
                 mode: LiveConnectionMode::TcpClient,
-                host: "192.168.1.20".to_owned(),
-                port: 5760,
+                udp: NetworkEndpointSettings {
+                    host: "127.0.0.1".to_owned(),
+                    port: 14600,
+                },
+                tcp: NetworkEndpointSettings {
+                    host: "192.168.1.20".to_owned(),
+                    port: 5762,
+                },
                 serial_path: "/dev/ttyUSB0".to_owned(),
                 baud: 921_600,
                 recording_enabled: true,
@@ -1946,6 +2013,36 @@ mod tests {
         assert!(json.contains("live_connection"));
         let decoded: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.live_connection, settings.live_connection);
+    }
+
+    #[test]
+    fn a_shared_live_address_is_migrated_to_the_mode_it_was_saved_with() {
+        let load = |mode: &str| -> LiveConnectionSettings {
+            serde_json::from_value(serde_json::json!({
+                "mode": mode,
+                "host": "192.168.1.20",
+                "port": 9000,
+                "baud": 57_600,
+            }))
+            .unwrap()
+        };
+        let saved = NetworkEndpointSettings {
+            host: "192.168.1.20".to_owned(),
+            port: 9000,
+        };
+
+        let udp = load("udp_server");
+        assert_eq!(udp.udp, saved);
+        assert_eq!(udp.tcp, NetworkEndpointSettings::default_tcp());
+        assert_eq!(udp.baud, 57_600);
+
+        let tcp = load("tcp_client");
+        assert_eq!(tcp.udp, NetworkEndpointSettings::default_udp());
+        assert_eq!(tcp.tcp, saved);
+
+        let serial = load("serial");
+        assert_eq!(serial.udp, NetworkEndpointSettings::default_udp());
+        assert_eq!(serial.tcp, NetworkEndpointSettings::default_tcp());
     }
 
     #[test]

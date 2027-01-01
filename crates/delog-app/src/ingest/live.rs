@@ -6,13 +6,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use delog_stream::{Endpoint, EndpointKind};
 
-use crate::config::settings::{LiveConnectionMode, LiveConnectionSettings};
+use crate::config::settings::{
+    LiveConnectionMode, LiveConnectionSettings, NetworkEndpointSettings,
+};
+
+#[derive(Debug)]
+struct NetworkFields {
+    host: String,
+    port: String,
+}
+
+impl NetworkFields {
+    fn from_settings(settings: &NetworkEndpointSettings) -> Self {
+        Self {
+            host: settings.host.clone(),
+            port: settings.port.to_string(),
+        }
+    }
+
+    fn to_settings(&self, default: NetworkEndpointSettings) -> NetworkEndpointSettings {
+        NetworkEndpointSettings {
+            host: self.host.trim().to_owned(),
+            port: self.port.trim().parse().unwrap_or(default.port),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, host_label: &str) {
+        dialog::field(ui, host_label, |ui| dialog::text_field(ui, &mut self.host));
+        dialog::field(ui, "Port", |ui| dialog::text_field(ui, &mut self.port));
+    }
+
+    fn socket_addr(&self) -> Result<SocketAddr, String> {
+        let ip = self
+            .host
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| "address must be an IP literal".to_owned())?;
+        let port = self
+            .port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "port must be 0-65535".to_owned())?;
+        Ok(SocketAddr::new(ip, port))
+    }
+}
 
 #[derive(Debug)]
 pub struct ConnectionDialog {
     kind: EndpointKind,
-    host: String,
-    port: String,
+    udp: NetworkFields,
+    tcp: NetworkFields,
     serial_path: String,
     baud: String,
     recording_enabled: bool,
@@ -25,8 +68,8 @@ impl Default for ConnectionDialog {
     fn default() -> Self {
         Self {
             kind: EndpointKind::UdpServer,
-            host: "0.0.0.0".to_owned(),
-            port: "14550".to_owned(),
+            udp: NetworkFields::from_settings(&NetworkEndpointSettings::default_udp()),
+            tcp: NetworkFields::from_settings(&NetworkEndpointSettings::default_tcp()),
             serial_path: default_serial_path(),
             baud: "115200".to_owned(),
             recording_enabled: false,
@@ -41,8 +84,8 @@ impl ConnectionDialog {
     pub fn from_settings(settings: &LiveConnectionSettings) -> Self {
         Self {
             kind: endpoint_kind(settings.mode),
-            host: settings.host.clone(),
-            port: settings.port.to_string(),
+            udp: NetworkFields::from_settings(&settings.udp),
+            tcp: NetworkFields::from_settings(&settings.tcp),
             serial_path: settings.serial_path.clone(),
             baud: settings.baud.to_string(),
             recording_enabled: settings.recording_enabled,
@@ -55,12 +98,8 @@ impl ConnectionDialog {
     pub fn to_settings(&self) -> LiveConnectionSettings {
         LiveConnectionSettings {
             mode: live_connection_mode(self.kind),
-            host: self.host.trim().to_owned(),
-            port: self
-                .port
-                .trim()
-                .parse()
-                .unwrap_or(default_port_u16(self.kind)),
+            udp: self.udp.to_settings(NetworkEndpointSettings::default_udp()),
+            tcp: self.tcp.to_settings(NetworkEndpointSettings::default_tcp()),
             serial_path: self.serial_path.trim().to_owned(),
             baud: self.baud.trim().parse().unwrap_or(115_200),
             recording_enabled: self.recording_enabled,
@@ -85,7 +124,6 @@ impl ConnectionDialog {
             .show(ctx, |ui| {
                 dialog::fixed_width(ui, dialog::FORM);
                 dialog::header(ui, "MAVLink Connection", "");
-                let prev_kind = self.kind;
                 dialog::field(ui, "Mode", |ui| {
                     egui::ComboBox::from_id_salt("live_endpoint_kind")
                         .width(ui.available_width())
@@ -96,24 +134,15 @@ impl ConnectionDialog {
                             }
                         });
                 });
-                // Swap to the new mode's default port only if the user
-                // hadn't customized the old one.
-                if self.kind != prev_kind && self.port.trim() == default_port(prev_kind) {
-                    self.port = default_port(self.kind).to_owned();
-                }
-                if self.kind == EndpointKind::Serial {
-                    dialog::field(ui, "Device", |ui| {
-                        dialog::text_field(ui, &mut self.serial_path)
-                    });
-                    dialog::field(ui, "Baud rate", |ui| dialog::text_field(ui, &mut self.baud));
-                } else {
-                    let label = if self.kind == EndpointKind::UdpServer {
-                        "Listen on"
-                    } else {
-                        "Connect to"
-                    };
-                    dialog::field(ui, label, |ui| dialog::text_field(ui, &mut self.host));
-                    dialog::field(ui, "Port", |ui| dialog::text_field(ui, &mut self.port));
+                match self.kind {
+                    EndpointKind::UdpServer => self.udp.ui(ui, "Listen on"),
+                    EndpointKind::TcpClient => self.tcp.ui(ui, "Connect to"),
+                    EndpointKind::Serial => {
+                        dialog::field(ui, "Device", |ui| {
+                            dialog::text_field(ui, &mut self.serial_path)
+                        });
+                        dialog::field(ui, "Baud rate", |ui| dialog::text_field(ui, &mut self.baud));
+                    }
                 }
 
                 dialog::field(ui, "Recording", |ui| {
@@ -182,10 +211,10 @@ impl ConnectionDialog {
     pub fn endpoint(&self) -> Result<Endpoint, String> {
         match self.kind {
             EndpointKind::UdpServer => Ok(Endpoint::UdpServer {
-                bind: self.socket_addr()?,
+                bind: self.udp.socket_addr()?,
             }),
             EndpointKind::TcpClient => Ok(Endpoint::TcpClient {
-                remote: self.socket_addr()?,
+                remote: self.tcp.socket_addr()?,
             }),
             EndpointKind::Serial => {
                 let baud = self
@@ -243,37 +272,6 @@ impl ConnectionDialog {
                 self.folder_picker = Some(rx);
             }
         }
-    }
-
-    fn socket_addr(&self) -> Result<SocketAddr, String> {
-        let ip = self
-            .host
-            .trim()
-            .parse::<IpAddr>()
-            .map_err(|_| "address must be an IP literal".to_owned())?;
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "port must be 0-65535".to_owned())?;
-        Ok(SocketAddr::new(ip, port))
-    }
-}
-
-// 14550 is the MAVLink/GCS UDP port; 5760 is ArduPilot SITL's TCP port.
-fn default_port(kind: EndpointKind) -> &'static str {
-    match kind {
-        EndpointKind::UdpServer => "14550",
-        EndpointKind::TcpClient => "5760",
-        EndpointKind::Serial => "",
-    }
-}
-
-fn default_port_u16(kind: EndpointKind) -> u16 {
-    match kind {
-        EndpointKind::UdpServer => 14550,
-        EndpointKind::TcpClient => 5760,
-        EndpointKind::Serial => 0,
     }
 }
 
@@ -345,8 +343,14 @@ mod tests {
     fn dialog(kind: EndpointKind) -> ConnectionDialog {
         ConnectionDialog {
             kind,
-            host: "127.0.0.1".to_owned(),
-            port: "14550".to_owned(),
+            udp: NetworkFields {
+                host: "127.0.0.1".to_owned(),
+                port: "14550".to_owned(),
+            },
+            tcp: NetworkFields {
+                host: "127.0.0.1".to_owned(),
+                port: "5760".to_owned(),
+            },
             serial_path: "/dev/ttyUSB0".to_owned(),
             baud: "57600".to_owned(),
             recording_enabled: false,
@@ -402,14 +406,14 @@ mod tests {
 
     #[test]
     fn builds_network_endpoint_for_each_mode() {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 14550);
+        let addr = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         assert_eq!(
             dialog(EndpointKind::UdpServer).endpoint().unwrap(),
-            Endpoint::UdpServer { bind: addr }
+            Endpoint::UdpServer { bind: addr(14550) }
         );
         assert_eq!(
             dialog(EndpointKind::TcpClient).endpoint().unwrap(),
-            Endpoint::TcpClient { remote: addr }
+            Endpoint::TcpClient { remote: addr(5760) }
         );
     }
 
@@ -427,7 +431,7 @@ mod tests {
     #[test]
     fn reports_invalid_address_and_baud() {
         let mut d = dialog(EndpointKind::TcpClient);
-        d.host = "localhost".to_owned();
+        d.tcp.host = "localhost".to_owned();
         assert_eq!(d.endpoint().unwrap_err(), "address must be an IP literal");
 
         let mut d = dialog(EndpointKind::Serial);
@@ -439,8 +443,14 @@ mod tests {
     fn restores_endpoint_from_last_live_connection_settings() {
         let settings = crate::config::settings::LiveConnectionSettings {
             mode: crate::config::settings::LiveConnectionMode::TcpClient,
-            host: "192.168.1.20".to_owned(),
-            port: 5760,
+            udp: NetworkEndpointSettings {
+                host: "127.0.0.1".to_owned(),
+                port: 14600,
+            },
+            tcp: NetworkEndpointSettings {
+                host: "192.168.1.20".to_owned(),
+                port: 5760,
+            },
             serial_path: "/dev/ttyUSB0".to_owned(),
             baud: 921_600,
             recording_enabled: true,
@@ -461,6 +471,53 @@ mod tests {
                 "/tmp/logs/delog-live-2026-06-13_16-54-56.tlog"
             ))
         );
+    }
+
+    #[test]
+    fn each_mode_keeps_its_own_address_and_port() {
+        let mut dialog = ConnectionDialog::default();
+        dialog.udp.host = "127.0.0.1".to_owned();
+        dialog.udp.port = "14600".to_owned();
+
+        dialog.kind = EndpointKind::TcpClient;
+        assert_eq!(
+            dialog.endpoint().unwrap(),
+            Endpoint::TcpClient {
+                remote: "127.0.0.1:5760".parse().unwrap()
+            }
+        );
+        dialog.tcp.host = "192.168.1.20".to_owned();
+        dialog.tcp.port = "5762".to_owned();
+
+        dialog.kind = EndpointKind::UdpServer;
+        let mut restored = ConnectionDialog::from_settings(&dialog.to_settings());
+        for dialog in [&mut dialog, &mut restored] {
+            assert_eq!(
+                dialog.endpoint().unwrap(),
+                Endpoint::UdpServer {
+                    bind: "127.0.0.1:14600".parse().unwrap()
+                }
+            );
+            dialog.kind = EndpointKind::TcpClient;
+            assert_eq!(
+                dialog.endpoint().unwrap(),
+                Endpoint::TcpClient {
+                    remote: "192.168.1.20:5762".parse().unwrap()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_port_in_an_inactive_mode_falls_back_to_that_modes_default() {
+        let mut dialog = dialog(EndpointKind::Serial);
+        dialog.udp.port = "abc".to_owned();
+        dialog.tcp.port = String::new();
+
+        assert!(dialog.endpoint().is_ok());
+        let settings = dialog.to_settings();
+        assert_eq!(settings.udp.port, 14550);
+        assert_eq!(settings.tcp.port, 5760);
     }
 
     #[test]
