@@ -266,7 +266,7 @@ mod dialog {
         let check = check(&["0", "3600", "7200"], CsvTimeUnit::Seconds);
         assert_eq!(check.tone, CheckTone::Warn);
         assert!(
-            check.text.ends_with("— is the unit right?"),
+            check.text.ends_with("- is the unit right?"),
             "{}",
             check.text
         );
@@ -290,7 +290,7 @@ mod dialog {
         assert_eq!(check.tone, CheckTone::Warn);
         assert_eq!(
             check.text,
-            "The sample rows all share one time — is the unit right?"
+            "The sample rows all share one time - is the unit right?"
         );
     }
 
@@ -300,7 +300,7 @@ mod dialog {
         assert_eq!(check.tone, CheckTone::Bad);
         assert_eq!(
             check.text,
-            "No readable times in the sample rows — check the column and unit; rows without a time are skipped"
+            "No readable times in the sample rows - check the column and unit; rows without a time are skipped"
         );
     }
 

@@ -1,15 +1,13 @@
 use delog_parsers::{CSV_DELIMITERS, CsvPreview, CsvTimeUnit, parse_timestamp_us};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{
-    Align, Color32, FontId, Galley, Layout, Painter, RichText, Sense, Stroke, TextStyle, Vec2,
-};
+use egui::{Align, Color32, FontId, Galley, Layout, Painter, Sense, Stroke, TextStyle, Vec2};
 use std::sync::Arc;
 
 use super::{CsvImportDraft, CsvImportEvent, CsvImportQueue, CsvTimeChoice};
 use crate::plotting::timeline::format_utc;
 use crate::ui::design_tokens::DesignTokens;
-use crate::ui::icons;
+use crate::ui::{dialog, icons};
 
 const UNITS: [(CsvTimeUnit, &str); 4] = [
     (CsvTimeUnit::Seconds, "s"),
@@ -81,7 +79,7 @@ pub fn time_check(
     let Some(&first) = times.first() else {
         return TimeCheck::new(
             CheckTone::Bad,
-            "No readable times in the sample rows — check the column and unit; rows without a time are skipped",
+            "No readable times in the sample rows - check the column and unit; rows without a time are skipped",
         );
     };
     let epoch = first >= EPOCH_FLOOR_US;
@@ -113,7 +111,7 @@ pub fn time_check(
     let Some(interval) = header_interval.or_else(|| steps.get(steps.len() / 2).copied()) else {
         return TimeCheck::new(
             CheckTone::Warn,
-            "The sample rows all share one time — is the unit right?",
+            "The sample rows all share one time - is the unit right?",
         );
     };
     let span = exact.iter().copied().fold(f64::NEG_INFINITY, f64::max)
@@ -138,7 +136,7 @@ pub fn time_check(
             format!("{text} - finer than the 1 µs time resolution, so some samples share a time"),
         )
     } else if !confirmed && (interval >= SLOW_INTERVAL_US || rate > FAST_RATE_HZ) {
-        TimeCheck::new(CheckTone::Warn, format!("{text} — is the unit right?"))
+        TimeCheck::new(CheckTone::Warn, format!("{text} - is the unit right?"))
     } else {
         TimeCheck::new(CheckTone::Ok, text)
     }
@@ -207,7 +205,7 @@ pub fn show(queue: &mut CsvImportQueue, ctx: &egui::Context) -> Option<CsvImport
     let popup_open = egui::Popup::is_any_open(ctx);
     let focused = ctx.memory(|memory| memory.focused());
     let mut drawn = Drawn::default();
-    egui::Modal::new(egui::Id::new("csv-import")).show(ctx, |ui| {
+    dialog::modal(ctx, "csv-import").show(ctx, |ui| {
         drawn = draw(ui, draft);
     });
     let (escape, enter) = ctx.input(|input| {
@@ -258,33 +256,29 @@ fn draft_check(draft: &CsvImportDraft) -> Option<TimeCheck> {
 
 fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {
     let tokens = DesignTokens::from_style(ui.style());
-    let weak = ui.visuals().weak_text_color();
-    let width = (ui.ctx().content_rect().width() * 0.8).clamp(520.0, 960.0);
-    ui.set_width(width);
+    dialog::modal_width(ui);
     let queued = draft.total > 1;
-
-    ui.horizontal(|ui| {
-        ui.heading("Import CSV");
-        ui.label(RichText::new(file_name(draft)).color(weak));
-        if queued {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} of {}", draft.position, draft.total)).color(weak),
-                );
-            });
-        }
-    });
-    ui.add_space(tokens.space_sm);
+    let detail = if queued {
+        format!(
+            "{} of {} · {}",
+            draft.position,
+            draft.total,
+            file_name(draft)
+        )
+    } else {
+        file_name(draft)
+    };
+    dialog::header(ui, "Import CSV", &detail);
 
     ui.horizontal(|ui| {
         ui.label("Click the column that holds time.");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             separator_combo(ui, draft);
-            ui.label(RichText::new("Separator").color(weak));
+            dialog::hint(ui, "Separator");
             ui.add_space(tokens.space_md);
             let count = draft.preview.header.len();
             let noun = if count == 1 { "column" } else { "columns" };
-            ui.label(RichText::new(format!("{count} {noun}")).color(weak));
+            dialog::hint(ui, format!("{count} {noun}"));
         });
     });
     ui.add_space(tokens.space_xs);
@@ -296,7 +290,7 @@ fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {
     if ui
         .checkbox(
             &mut row_numbers,
-            "No time column — number the rows (1 row = 1 s)",
+            "No time column - number the rows (1 row = 1 s)",
         )
         .changed()
     {
@@ -304,8 +298,7 @@ fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {
     }
     ui.add_space(tokens.space_sm);
 
-    ui.horizontal(|ui| {
-        ui.label("Unit");
+    dialog::field(ui, "Unit", |ui| {
         ui.add_enabled_ui(
             matches!(draft.choice, Some(CsvTimeChoice::Column(_))),
             |ui| {
@@ -317,12 +310,9 @@ fn draw(ui: &mut egui::Ui, draft: &mut CsvImportDraft) -> Drawn {
         );
     });
     ui.add_space(tokens.space_xs);
-    check_line(ui, draft, &tokens);
-
-    ui.add_space(tokens.space_sm);
-    ui.separator();
+    check_line(ui, draft);
     Drawn {
-        action: footer(ui, draft, queued, &tokens),
+        action: footer(ui, draft, queued),
         selected_column,
     }
 }
@@ -418,43 +408,40 @@ fn preview_grid(
     let grid_id = egui::Id::new(("csv-import-grid", draft.position, &draft.path));
     let mut selected_column = None;
 
-    egui::Frame::new()
-        .stroke(style.line)
-        .corner_radius(tokens.radius)
-        .show(ui, |ui| {
-            let visible = total.min(ui.available_width());
-            let overflow = total > ui.available_width();
-            if overflow {
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            }
-            egui::ScrollArea::horizontal()
-                .id_salt(grid_id)
-                .auto_shrink([true, true])
-                .min_scrolled_width(visible)
-                .max_width(visible)
-                .scroll_bar_visibility(if overflow {
-                    ScrollBarVisibility::AlwaysVisible
-                } else {
-                    ScrollBarVisibility::VisibleWhenNeeded
-                })
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        for (index, width) in widths.iter().enumerate() {
-                            let column = GridColumn {
-                                index,
-                                width: *width,
-                                height,
-                            };
-                            if let Some(id) =
-                                preview_column(ui, draft, &column, grid_id, &style, tokens)
-                            {
-                                selected_column = Some(id);
-                            }
+    dialog::outlined(ui, |ui| {
+        let visible = total.min(ui.available_width());
+        let overflow = total > ui.available_width();
+        if overflow {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        }
+        egui::ScrollArea::horizontal()
+            .id_salt(grid_id)
+            .auto_shrink([true, true])
+            .min_scrolled_width(visible)
+            .max_width(visible)
+            .scroll_bar_visibility(if overflow {
+                ScrollBarVisibility::AlwaysVisible
+            } else {
+                ScrollBarVisibility::VisibleWhenNeeded
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for (index, width) in widths.iter().enumerate() {
+                        let column = GridColumn {
+                            index,
+                            width: *width,
+                            height,
+                        };
+                        if let Some(id) =
+                            preview_column(ui, draft, &column, grid_id, &style, tokens)
+                        {
+                            selected_column = Some(id);
                         }
-                    });
+                    }
                 });
-        });
+            });
+    });
     selected_column
 }
 
@@ -645,82 +632,40 @@ fn column_tooltip(draft: &CsvImportDraft, index: usize) -> String {
     lines.join("\n")
 }
 
-fn check_line(ui: &mut egui::Ui, draft: &CsvImportDraft, tokens: &DesignTokens) {
-    let visuals = ui.visuals();
-    let (icon, tint, text, text_color) = match draft_check(draft) {
+fn check_line(ui: &mut egui::Ui, draft: &CsvImportDraft) {
+    let (tone, text) = match draft_check(draft) {
         None => (
-            icons::clock(),
-            visuals.weak_text_color(),
+            dialog::Tone::Hint,
             "Pick the time column to check its unit.".to_owned(),
-            visuals.weak_text_color(),
         ),
-        Some(check) => match check.tone {
-            CheckTone::Ok => (
-                icons::check(),
-                visuals.hyperlink_color,
-                check.text,
-                visuals.text_color(),
-            ),
-            CheckTone::Warn => (
-                icons::circle_alert(),
-                visuals.warn_fg_color,
-                check.text,
-                visuals.warn_fg_color,
-            ),
-            CheckTone::Bad => (
-                icons::circle_alert(),
-                visuals.error_fg_color,
-                check.text,
-                visuals.error_fg_color,
-            ),
-        },
+        Some(check) => {
+            let tone = match check.tone {
+                CheckTone::Ok => dialog::Tone::Ok,
+                CheckTone::Warn => dialog::Tone::Warn,
+                CheckTone::Bad => dialog::Tone::Error,
+            };
+            (tone, check.text)
+        }
     };
-    ui.horizontal(|ui| {
-        ui.add(
-            egui::Image::new(icon)
-                .tint(tint)
-                .fit_to_exact_size(Vec2::splat(tokens.icon_size * 0.8)),
-        );
-        ui.label(RichText::new(text).color(text_color));
-    });
+    dialog::notice(ui, tone, &text);
 }
 
-fn footer(
-    ui: &mut egui::Ui,
-    draft: &CsvImportDraft,
-    queued: bool,
-    tokens: &DesignTokens,
-) -> Option<Action> {
+fn footer(ui: &mut egui::Ui, draft: &CsvImportDraft, queued: bool) -> Option<Action> {
     let mut action = None;
-    let can_load = draft.config().is_some();
-    ui.horizontal(|ui| {
-        if queued
-            && ui
-                .add(egui::Button::new("Skip remaining").frame(false))
-                .clicked()
+    dialog::actions(ui, |ui| {
+        if dialog::primary(ui, draft.config().is_some(), "Load")
+            .on_disabled_hover_text("Pick the time column first")
+            .clicked()
         {
+            action = Some(Action::Load);
+        }
+        let skip = if queued { "Skip" } else { "Cancel" };
+        if dialog::secondary(ui, skip).clicked() {
+            action = Some(Action::Skip);
+        }
+        if queued && dialog::secondary(ui, "Skip remaining").clicked() {
             action = Some(Action::SkipRemaining);
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let visuals = ui.visuals();
-            let load = egui::Button::new(RichText::new("Load").strong())
-                .fill(visuals.selection.bg_fill)
-                .min_size(Vec2::new(72.0, tokens.control_height));
-            if ui
-                .add_enabled(can_load, load)
-                .on_disabled_hover_text("Pick the time column first")
-                .clicked()
-            {
-                action = Some(Action::Load);
-            }
-            let cancel = if queued { "Skip" } else { "Cancel" };
-            if ui
-                .add(egui::Button::new(cancel).min_size(Vec2::new(72.0, tokens.control_height)))
-                .clicked()
-            {
-                action = Some(Action::Skip);
-            }
-        });
     });
     action
 }
