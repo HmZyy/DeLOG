@@ -317,10 +317,11 @@ fn prepare_rendered_geometry(
             GapBehavior::Connect,
         );
         rendered.push(candidate);
-        raw_ranges.push(visible_y.is_finite().then(|| {
-            PreparedYRange::new(cache.y_origin(), visible_y.min as f64, visible_y.max as f64)
-                .expect("finite cache extrema form a valid range")
-        }));
+        raw_ranges.push(PreparedYRange::new(
+            cache.y_origin(),
+            visible_y.min as f64,
+            visible_y.max as f64,
+        ));
     }
     let ranges = prepared_y_ranges(mode, &raw_ranges);
     let lanes = gpu::sync_lane_fractions(rendered.len(), mode);
