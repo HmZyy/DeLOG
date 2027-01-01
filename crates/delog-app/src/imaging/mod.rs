@@ -25,6 +25,19 @@ impl LiveImages<'_> {
     }
 }
 
+pub(crate) fn image_topic(
+    snapshot: &StoreSnapshot,
+    source: SourceId,
+    name: &str,
+) -> Option<TopicId> {
+    let source = snapshot.source(source).filter(|s| !s.entry.removed)?;
+    let named = |id: &TopicId| {
+        let live = live_images(snapshot, *id);
+        live.is_some_and(|live| live.images.topic == name)
+    };
+    source.topics.iter().copied().find(named)
+}
+
 pub(crate) fn live_images(snapshot: &StoreSnapshot, topic: TopicId) -> Option<LiveImages<'_>> {
     let entry = &snapshot.topic(topic).filter(|t| !t.entry.removed)?.entry;
     let source = &snapshot.source(entry.source)?.entry;

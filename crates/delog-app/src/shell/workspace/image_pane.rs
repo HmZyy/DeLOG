@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use delog_core::identity::TopicId;
+use delog_core::identity::{SourceEntry, TopicId};
 use delog_core::snapshot::StoreSnapshot;
 use delog_parsers::mcap::FrameError;
 use egui::{Pos2, Rect, Vec2};
 
 use super::{Behavior, DropEdge};
-use crate::imaging::live_images;
-use crate::imaging::loader::{FrameJob, FrameKey, FrameResult};
+use crate::imaging::loader::{FrameJob, FrameKey, FrameLoader, FrameResult, Recording};
+use crate::imaging::{LiveImages, image_topic, live_images};
 use crate::plotting::browser::TopicDrag;
 use crate::ui::logging::{LogLevel, PendingLog};
 use crate::ui::{components, icons};
@@ -52,6 +52,8 @@ pub struct ImagePane {
     loading: bool,
     error: Option<(String, Instant)>,
     logged: Option<String>,
+    source_label: Option<String>,
+    seen_sources: u32,
 }
 
 impl ImagePane {
@@ -67,6 +69,8 @@ impl ImagePane {
             loading: false,
             error: None,
             logged: None,
+            source_label: None,
+            seen_sources: 0,
         }
     }
 
@@ -74,6 +78,34 @@ impl ImagePane {
         let id = self.id;
         *self = Self::new(Some(topic), name);
         self.id = id;
+    }
+
+    pub(super) fn reconnect(&mut self, snapshot: &StoreSnapshot) {
+        if let Some(live) = self.topic.and_then(|topic| live_images(snapshot, topic)) {
+            let label = snapshot.source(live.source).map(|s| s.entry.label.clone());
+            self.source_label = label;
+            self.seen_sources = next_source(snapshot);
+            return;
+        }
+        let found: Vec<_> = snapshot
+            .sources
+            .iter()
+            .filter_map(|source| {
+                let topic = image_topic(snapshot, source.entry.id, &self.topic_name)?;
+                Some((&source.entry, topic))
+            })
+            .collect();
+        let only = |accept: &dyn Fn(&SourceEntry) -> bool| {
+            let mut matching = found.iter().filter(|(source, _)| accept(source));
+            let (_, topic) = matching.next()?;
+            matching.next().is_none().then_some(*topic)
+        };
+        let previous = self.source_label.as_deref().map(file_label);
+        self.topic = only(&|source| source.id.0 >= self.seen_sources)
+            .or_else(|| only(&|source| Some(file_label(&source.label)) == previous));
+        if self.topic.is_some() {
+            self.reconnect(snapshot);
+        }
     }
 
     fn place(&self, area: Rect, size: [u32; 2]) -> Rect {
@@ -167,7 +199,64 @@ impl ImagePane {
         None
     }
 
-    fn message(&self) -> Option<String> {
+    fn load(
+        &mut self,
+        ctx: &egui::Context,
+        frames: &mut FrameLoader,
+        live: &LiveImages<'_>,
+        target: Target,
+        recording: Option<Recording>,
+    ) -> Option<String> {
+        let Some(recording) = recording else {
+            return self.advance(ctx, None, None);
+        };
+        if self.error.is_none()
+            && let Some(shown) = &mut self.shown
+            && shown.target.key == target.key
+        {
+            shown.target = target;
+            self.loading = false;
+            return None;
+        }
+        if let Some((_, since)) = &mut self.error
+            && self.shown.is_none()
+        {
+            if since.elapsed() >= RETRY {
+                *since = Instant::now();
+                if let Some(Err(FrameError::Missing | FrameError::Changed)) =
+                    frames.get(&target.key)
+                {
+                    frames.retry(&target.key);
+                }
+            }
+            ctx.request_repaint_after(RETRY);
+        }
+        let job = FrameJob {
+            key: target.key,
+            recording,
+            images: live.images.clone(),
+            max_side: ctx.input(|i| i.max_texture_side) as u32,
+        };
+        frames.want(self.id, job);
+        let result = frames.get(&target.key);
+        if result.is_none()
+            && let Some(shown) = &self.shown
+            && let Some((index, picture)) = frames.late_frame(&target.key, shown.target.key.index)
+        {
+            let late = Target {
+                key: FrameKey {
+                    index,
+                    ..target.key
+                },
+                time_us: live.effective_time(index),
+                ..target
+            };
+            self.advance(ctx, Some(late), Some(Ok(picture)));
+        }
+        self.advance(ctx, Some(target), result)
+    }
+
+    pub(super) fn message(&self) -> Option<String> {
         if let Some((error, _)) = &self.error {
             return Some(error.clone());
         }
@@ -239,6 +328,18 @@ pub(super) fn topic_drop_zone<R>(
     let kind = egui::StrokeKind::Inside;
     ui.painter().rect_stroke(landing, 2.0, stroke, kind);
     (contents, None)
+}
+
+fn file_label(label: &str) -> &str {
+    match label.rsplit_once('#') {
+        Some((file, copy)) if copy.parse::<u32>().is_ok() => file,
+        _ => label,
+    }
+}
+
+fn next_source(snapshot: &StoreSnapshot) -> u32 {
+    let ids = snapshot.sources.iter().map(|source| source.entry.id.0);
+    ids.max().map_or(0, |id| id + 1)
 }
 
 pub fn image_step_target(
@@ -345,6 +446,9 @@ impl Behavior<'_> {
 
     fn load_image(&mut self, ctx: &egui::Context, pane: &mut ImagePane) {
         let snapshot = self.services.snapshot;
+        if pane.seen_sources == 0 {
+            pane.reconnect(snapshot);
+        }
         let wanted = pane.topic.and_then(|topic| {
             let live = live_images(snapshot, topic)?;
             let index = live.frame_at(self.services.playhead_us?)?;
@@ -364,48 +468,9 @@ impl Behavior<'_> {
             pane.advance(ctx, None, None);
             return;
         };
-        let frames = &mut *self.services.frames;
-        if let Some((_, since)) = &mut pane.error
-            && pane.shown.is_none()
-        {
-            if since.elapsed() >= RETRY {
-                *since = Instant::now();
-                if let Some(Err(FrameError::Missing | FrameError::Changed)) =
-                    frames.get(&target.key)
-                {
-                    frames.retry(&target.key);
-                }
-            }
-            ctx.request_repaint_after(RETRY);
-        }
-        let result = match self.services.session.recording(live.source) {
-            Some(recording) => {
-                let job = FrameJob {
-                    key: target.key,
-                    recording,
-                    images: live.images.clone(),
-                    max_side: ctx.input(|i| i.max_texture_side) as u32,
-                };
-                frames.want(pane.id, job);
-                frames.get(&target.key)
-            }
-            None => Some(Err(FrameError::Missing)),
-        };
-        if result.is_none()
-            && let Some(shown) = &pane.shown
-            && let Some((index, picture)) = frames.late_frame(&target.key, shown.target.key.index)
-        {
-            let late = Target {
-                key: FrameKey {
-                    index,
-                    ..target.key
-                },
-                time_us: live.effective_time(index),
-                ..target
-            };
-            pane.advance(ctx, Some(late), Some(Ok(picture)));
-        }
-        if let Some(text) = pane.advance(ctx, Some(target), result) {
+        let recording = self.services.session.recording(live.source);
+        let log = pane.load(ctx, self.services.frames, &live, target, recording);
+        if let Some(text) = log {
             let log = PendingLog::with_target(LogLevel::Error, "images", text);
             self.actions.logs.push(log);
         }
@@ -413,7 +478,7 @@ impl Behavior<'_> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use delog_core::identity::{IdentityRegistry, SourceId, SourceMetadata};
@@ -421,6 +486,37 @@ pub(super) mod tests {
 
     use super::*;
     use crate::imaging::decode::Picture;
+
+    pub fn add_recording(
+        identity: &mut IdentityRegistry,
+        label: &str,
+        has_images: bool,
+    ) -> (SourceId, TopicId) {
+        let source = identity.add_source(label);
+        let topic = identity.add_topic(source, "cam.image").unwrap();
+        let images = has_images.then(|| ImageTopic {
+            topic: "cam.image".into(),
+            formats: vec![FrameFormat::Compressed].into(),
+            frames: vec![FrameRef {
+                time_us: 0,
+                chunk_start: None,
+                offset: 0,
+                len: 1,
+                format: 0,
+            }]
+            .into(),
+        });
+        let meta = SourceMetadata {
+            images: images.into_iter().collect(),
+            ..SourceMetadata::default()
+        };
+        identity.set_source_metadata(source, meta);
+        (source, topic)
+    }
+
+    pub fn snapshot_of(identity: &IdentityRegistry) -> StoreSnapshot {
+        StoreSnapshot::from_registry(identity, [], 0).unwrap()
+    }
 
     pub fn image_snapshot(offset_us: i64, times: &[i64]) -> (StoreSnapshot, TopicId) {
         let mut identity = IdentityRegistry::new();
@@ -607,5 +703,85 @@ pub(super) mod tests {
         assert_eq!(uploads(&ctx), 1);
         pane.advance(&ctx, Some(target(2)), picture(8, 4));
         assert_eq!(uploads(&ctx), 1);
+    }
+
+    fn recording() -> Recording {
+        Recording {
+            path: "flight.mcap".into(),
+            len: 0,
+            modified: None,
+        }
+    }
+
+    fn target_of(live: &LiveImages<'_>, topic: TopicId, index: usize) -> Target {
+        Target {
+            key: FrameKey {
+                source: live.source,
+                topic,
+                index,
+            },
+            time_us: live.effective_time(index),
+            total: live.images.frames.len(),
+        }
+    }
+
+    #[test]
+    fn paused_panes_settle_even_when_their_pictures_do_not_fit_the_cache_together() {
+        use std::sync::atomic::AtomicUsize;
+
+        const PANES: usize = 9;
+        let times: Vec<i64> = (0..PANES as i64).collect();
+        let (snapshot, topic) = image_snapshot(0, &times);
+        let live = live_images(&snapshot, topic).unwrap();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let ctx = egui::Context::default();
+        let mut frames = FrameLoader::with_load(ctx.clone(), {
+            let loads = loads.clone();
+            Box::new(move |_| {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Ok(Picture {
+                    width: 2048,
+                    height: 2048,
+                    rgba: vec![0; 2048 * 2048 * 4],
+                })
+            })
+        });
+        let mut panes: Vec<_> = (0..PANES).map(|_| pane()).collect();
+        let mut round = |panes: &mut Vec<ImagePane>| {
+            for (index, pane) in panes.iter_mut().enumerate() {
+                let target = target_of(&live, topic, index);
+                pane.load(&ctx, &mut frames, &live, target, Some(recording()));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let started = Instant::now();
+        while panes.iter().any(|pane| pane.shown.is_none()) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            round(&mut panes);
+        }
+        for _ in 0..30 {
+            round(&mut panes);
+        }
+        let settled = loads.load(Ordering::Relaxed);
+        for _ in 0..30 {
+            round(&mut panes);
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), settled);
+        for pane in &panes {
+            assert!(!pane.caption(0).unwrap().ends_with("loading"));
+        }
+    }
+
+    #[test]
+    fn closing_a_recording_is_not_reported_as_a_missing_file() {
+        let (snapshot, topic) = image_snapshot(0, &[0]);
+        let live = live_images(&snapshot, topic).unwrap();
+        let ctx = egui::Context::default();
+        let mut frames = FrameLoader::new(ctx.clone());
+        let mut pane = pane();
+        pane.advance(&ctx, Some(target_of(&live, topic, 0)), picture(8, 4));
+        let target = target_of(&live, topic, 0);
+        assert_eq!(pane.load(&ctx, &mut frames, &live, target, None), None);
+        assert_eq!(pane.message().as_deref(), Some("No image yet"));
     }
 }

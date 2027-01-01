@@ -326,6 +326,14 @@ impl Workspace {
         resolved
     }
 
+    pub fn reconnect_images(&mut self, snapshot: &StoreSnapshot) {
+        for tile in self.tree.tiles.tiles_mut() {
+            if let egui_tiles::Tile::Pane(Pane::Image(pane)) = tile {
+                pane.reconnect(snapshot);
+            }
+        }
+    }
+
     pub fn prune_removed_fields(&mut self, snapshot: &StoreSnapshot) -> Vec<FieldId> {
         let mut removed = Vec::new();
         for pane in self.plot_panes_mut() {
