@@ -21,6 +21,7 @@
 //! ROS 2 and other encodings are reported and skipped. A warning is emitted if
 //! a file yields no topics because every channel was skipped.
 
+mod frame_rows;
 mod images;
 mod json;
 mod json_topic;
@@ -49,10 +50,12 @@ use delog_core::parse_ctl::ParseCtl;
 use delog_core::schema::{FieldSchema, TopicSchema};
 use delog_core::time::{TimeRange, TimestampUs};
 use mcap::records::Record;
+use prost_reflect::MessageDescriptor;
 
 use crate::parser::{LogParser, ParseError, ReadSeek, Sniff};
 
-use self::images::RecordPosition;
+use self::frame_rows::HeldRows;
+use self::images::{ImageShape, RecordPosition};
 use self::json::Scalar;
 use self::json_topic::{AppendOutcome, Col, EventTopic, NumericTopic, dtype_of};
 use self::protobuf::{MessageTime, ProtobufChannel};
@@ -165,6 +168,7 @@ struct Decoder<'a> {
     first_log_ns: Option<u64>,
     protobuf_topics: u64,
     answer: Option<SchemaAnswer>,
+    held: HeldRows,
     images: Vec<ImageTopic>,
 }
 
@@ -193,6 +197,7 @@ impl<'a> Decoder<'a> {
             first_log_ns: None,
             protobuf_topics: 0,
             answer: None,
+            held: HeldRows::default(),
             images: Vec::new(),
         }
     }
@@ -215,6 +220,10 @@ impl<'a> Decoder<'a> {
             if self.ctl.is_cancelled() {
                 return self.cancelled();
             }
+        }
+
+        if self.expects_images() {
+            self.held.activate();
         }
 
         let mut reader = Records::from_start(src, self.total_bytes).map_err(ParseError::Io)?;
@@ -240,7 +249,12 @@ impl<'a> Decoder<'a> {
                 Ok((opcode, position, data)) => {
                     records::parse(opcode, data).map(|record| (record, position))
                 }
-                Err(ReadError::Io(error)) => return Err(ParseError::Io(error)),
+                Err(ReadError::Io(error)) => {
+                    if self.held.is_active() {
+                        self.finish();
+                    }
+                    return Err(ParseError::Io(error));
+                }
                 Err(ReadError::Format(error)) => Err(error),
             };
             match parsed {
@@ -272,6 +286,24 @@ impl<'a> Decoder<'a> {
         let summary = self.summary();
         self.sink.close_source(self.source, summary.clone());
         Ok(summary)
+    }
+
+    fn expects_images(&self) -> bool {
+        self.scan.channels.iter().any(|(&id, channel)| {
+            channel.encoding() == ChannelEncoding::Protobuf
+                && self
+                    .message_type(id, channel.schema.as_ref())
+                    .is_ok_and(|message| ImageShape::is_image(&message))
+        })
+    }
+
+    fn message_type(
+        &self,
+        channel_id: u16,
+        schema: Option<&ScannedSchema>,
+    ) -> Result<MessageDescriptor, String> {
+        let chosen = self.answer.as_ref().and_then(|a| a.message(channel_id));
+        chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok)
     }
 
     fn request_schemas(&mut self, provider: &dyn SchemaProvider) {
@@ -507,8 +539,7 @@ impl<'a> Decoder<'a> {
         topic: &str,
         schema: Option<&ScannedSchema>,
     ) -> ChannelPlan {
-        let chosen = self.answer.as_ref().and_then(|a| a.message(channel_id));
-        let message = match chosen.map_or_else(|| protobuf::schema::embedded_type(schema), Ok) {
+        let message = match self.message_type(channel_id, schema) {
             Ok(message) => message,
             Err(reason) => {
                 let name = schema.map_or("", |s| s.name.as_str());
@@ -532,6 +563,9 @@ impl<'a> Decoder<'a> {
                 if let Some(diag) = channel.limits() {
                     self.diag(diag);
                 }
+                if channel.has_images() {
+                    self.held.activate();
+                }
                 ChannelPlan::Protobuf(Box::new(channel))
             }
             Err(error) => {
@@ -554,20 +588,25 @@ impl<'a> Decoder<'a> {
         let source = self.source;
         if let Some(ChannelPlan::Protobuf(channel)) = self.plans.get_mut(&channel_id) {
             let output = channel.append(time, position, data, source);
-            self.submit_output(output);
+            self.submit_output(channel_id, output);
         }
     }
 
-    fn submit_output(&mut self, output: protobuf::Output) {
-        for batch in output.batches {
+    fn submit_output(&mut self, channel_id: u16, output: protobuf::Output) {
+        let main = self.held.push(channel_id, output.main);
+        self.submit_batches(main.into_iter().chain(output.batches));
+        for diag in output.diags {
+            self.diag(diag);
+        }
+    }
+
+    fn submit_batches(&mut self, batches: impl IntoIterator<Item = ParsedBatch>) {
+        for batch in batches {
             self.row_count += batch.rows() as u64;
             if let Some(range) = batch_range(&batch) {
                 self.time_range = Some(self.time_range.map_or(range, |r| r.union(range)));
             }
             self.sink.submit(batch);
-        }
-        for diag in output.diags {
-            self.diag(diag);
         }
     }
 
@@ -684,9 +723,10 @@ impl<'a> Decoder<'a> {
             {
                 self.protobuf_topics += channel.topics();
                 let mut output = channel.finish(source);
-                self.images
-                    .extend(output.images.take().map(|found| found.images));
-                self.submit_output(output);
+                if let Some(images) = output.images.take() {
+                    self.held.add_images(id, images);
+                }
+                self.submit_output(id, output);
                 continue;
             }
             let batch = match self.plans.get_mut(&id) {
@@ -700,6 +740,9 @@ impl<'a> Decoder<'a> {
                 self.sink.submit(batch);
             }
         }
+        let (rows, images) = std::mem::take(&mut self.held).release();
+        self.submit_batches(rows);
+        self.images = images;
     }
 
     fn diag(&mut self, diag: Diag) {

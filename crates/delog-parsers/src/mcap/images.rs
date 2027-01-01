@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use delog_core::images::{FrameFormat, FrameRef, ImageTopic};
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
-use prost_reflect::{FieldDescriptor, Kind, MessageDescriptor};
+use prost_reflect::{Kind, MessageDescriptor};
 
 use super::protobuf::MessageTime;
 use super::protobuf::decode::Value;
@@ -47,36 +47,55 @@ pub struct RawFrame {
     stamps: Vec<Option<i64>>,
 }
 
-impl ImageShape {
-    pub fn detect(message: &MessageDescriptor, table: &TablePlan) -> Option<Self> {
+struct Fields {
+    data: u32,
+    raw: bool,
+}
+
+impl Fields {
+    fn find(message: &MessageDescriptor) -> Option<Self> {
         let singular = |name: &str, accepts: fn(&Kind) -> bool| {
             message
                 .get_field_by_name(name)
                 .filter(|field| !field.is_list() && !field.is_map() && accepts(&field.kind()))
         };
-        let slot = |field: FieldDescriptor| {
-            table
-                .columns
-                .iter()
-                .position(|column| column.name == field.name())
-        };
         let is_text = |kind: &Kind| matches!(kind, Kind::String);
-        let data = singular("data", |kind| matches!(kind, Kind::Bytes))?;
-        let sized =
-            ["width", "height"].map(|name| message.get_field_by_name(name).is_some()) != [false; 2];
-        let raw = if sized {
-            Some(RawSlots {
-                width: slot(singular("width", is_integer)?)?,
-                height: slot(singular("height", is_integer)?)?,
-                step: slot(singular("step", is_integer)?)?,
-                encoding: slot(singular("encoding", is_text)?)?,
-            })
+        let data = singular("data", |kind| matches!(kind, Kind::Bytes))?.number();
+        let raw = ["width", "height"]
+            .iter()
+            .any(|name| message.get_field_by_name(name).is_some());
+        if raw {
+            for name in ["width", "height", "step"] {
+                singular(name, is_integer)?;
+            }
+            singular("encoding", is_text)?;
         } else {
             singular("format", is_text)?;
+        }
+        Some(Self { data, raw })
+    }
+}
+
+impl ImageShape {
+    pub fn is_image(message: &MessageDescriptor) -> bool {
+        Fields::find(message).is_some()
+    }
+
+    pub fn detect(message: &MessageDescriptor, table: &TablePlan) -> Option<Self> {
+        let fields = Fields::find(message)?;
+        let slot = |name: &str| table.columns.iter().position(|column| column.name == name);
+        let raw = if fields.raw {
+            Some(RawSlots {
+                width: slot("width")?,
+                height: slot("height")?,
+                step: slot("step")?,
+                encoding: slot("encoding")?,
+            })
+        } else {
             None
         };
         Some(Self {
-            data: data.number(),
+            data: fields.data,
             raw,
             stamps: table.candidates.clone(),
         })
@@ -219,13 +238,14 @@ impl FrameIndexer {
                 None => (time.log_ns / 1000) as i64,
             };
         }
+        let times = self
+            .frames
+            .iter()
+            .map(|(frame, time)| (time.publish_ns, frame.time_us))
+            .collect();
         self.frames.sort_by_key(|(frame, _)| frame.time_us);
         Some(IndexedImages {
-            times: self
-                .frames
-                .iter()
-                .map(|(frame, time)| (time.publish_ns, frame.time_us))
-                .collect(),
+            times,
             images: ImageTopic {
                 topic: topic.to_owned(),
                 formats: self.formats.into(),

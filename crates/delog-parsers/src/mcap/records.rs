@@ -13,6 +13,8 @@ const MIN_RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const PREFIX: u64 = 9;
 const BUFFER: usize = 64 * 1024;
 
+type LocatedRecord<'a> = (u8, RecordPosition, &'a [u8]);
+
 #[derive(Debug)]
 pub enum ReadError {
     Io(std::io::Error),
@@ -150,7 +152,7 @@ impl<'a> Records<'a> {
             .map(|next| next.map(|(opcode, _, data)| (opcode, data)))
     }
 
-    pub fn next_at(&mut self) -> Option<Result<(u8, RecordPosition, &[u8]), ReadError>> {
+    pub fn next_at(&mut self) -> Option<Result<LocatedRecord<'_>, ReadError>> {
         match self.advance() {
             Ok(Some(opcode)) => Some(Ok((opcode, self.position, &self.buf))),
             Ok(None) => {

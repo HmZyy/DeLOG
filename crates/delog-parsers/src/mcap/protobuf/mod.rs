@@ -33,6 +33,7 @@ pub struct ProtobufChannel {
 
 #[derive(Default)]
 pub struct Output {
+    pub main: Vec<ParsedBatch>,
     pub batches: Vec<ParsedBatch>,
     pub diags: Vec<Diag>,
     pub images: Option<IndexedImages>,
@@ -92,13 +93,24 @@ impl ProtobufChannel {
         {
             indexer.push(position, time, frame);
         }
-        for (table, scratch) in self.tables.iter_mut().zip(&self.scratch.tables) {
+        for (index, (table, scratch)) in
+            self.tables.iter_mut().zip(&self.scratch.tables).enumerate()
+        {
             table.append(time, scratch, data);
             if table.rows() >= BATCH_ROWS {
-                out.batches.extend(table.flush(source));
+                let full = table.flush(source);
+                if index == 0 {
+                    out.main.extend(full);
+                } else {
+                    out.batches.extend(full);
+                }
             }
         }
         out
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.images.is_some()
     }
 
     pub fn topics(&self) -> u64 {
@@ -123,11 +135,15 @@ impl ProtobufChannel {
                 ),
             ));
         }
-        for table in self.tables {
+        for (index, table) in self.tables.into_iter().enumerate() {
             let name = table.name().to_owned();
             match table.finish(source) {
                 Ok(finished) => {
-                    out.batches.extend(finished.batches);
+                    if index == 0 {
+                        out.main.extend(finished.batches);
+                    } else {
+                        out.batches.extend(finished.batches);
+                    }
                     out.diags
                         .extend(finished.time.map(|time| time_diag(&name, time)));
                     out.diags.extend(finished.cut_lists.into_iter().map(|cut| {
