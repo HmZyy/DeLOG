@@ -11,6 +11,7 @@ use super::images::RecordPosition;
 
 const MIN_RECORD_LIMIT: u64 = 256 * 1024 * 1024;
 const PREFIX: u64 = 9;
+const INT_MAP_ENTRY: usize = 10;
 const BUFFER: usize = 64 * 1024;
 
 type LocatedRecord<'a> = (u8, RecordPosition, &'a [u8]);
@@ -360,27 +361,30 @@ impl From<std::io::Error> for ReadError {
 }
 
 enum Part {
+    IntMap,
     Skip(usize),
     Text,
     TextMap,
 }
 
 pub fn parse(opcode: u8, data: &[u8]) -> Result<Record<'_>, McapError> {
-    use Part::{Skip, Text, TextMap};
+    use Part::{IntMap, Skip, Text, TextMap};
     let layout: &[Part] = match opcode {
         op::HEADER => &[Text, Text],
         op::SCHEMA => &[Skip(2), Text, Text],
         op::CHANNEL => &[Skip(4), Text, Text, TextMap],
         op::CHUNK => &[Skip(28), Text],
-        op::CHUNK_INDEX => &[Skip(32), Text, Skip(8), Text],
+        op::CHUNK_INDEX => &[Skip(32), IntMap, Skip(8), Text],
         op::ATTACHMENT => &[Skip(16), Text, Text, Skip(12)],
         op::ATTACHMENT_INDEX => &[Skip(40), Text, Text],
         op::METADATA => &[Text, TextMap],
+        op::METADATA_INDEX => &[Skip(16), Text],
         _ => &[],
     };
     let mut at = 0;
     for part in layout {
         let fits = match part {
+            IntMap => int_map(data, &mut at),
             Skip(len) => skip(data, &mut at, *len),
             Text => text(data, &mut at).is_some(),
             TextMap => text_map(data, &mut at),
@@ -397,6 +401,15 @@ fn skip(data: &[u8], at: &mut usize, len: usize) -> bool {
     *at <= data.len()
 }
 
+fn int_map(data: &[u8], at: &mut usize) -> bool {
+    let Some(start) = text(data, at) else {
+        return false;
+    };
+    let len = (*at - start).next_multiple_of(INT_MAP_ENTRY);
+    *at = start;
+    skip(data, at, len)
+}
+
 fn text(data: &[u8], at: &mut usize) -> Option<usize> {
     let len = u32::from_le_bytes(*data.get(*at..)?.first_chunk()?) as usize;
     let start = *at + 4;
@@ -411,7 +424,7 @@ fn text_map(data: &[u8], at: &mut usize) -> bool {
     let end = *at;
     *at = start;
     while *at < end {
-        if text(data, at).is_none() {
+        if text(data, at).is_none() || text(data, at).is_none() {
             return false;
         }
     }
@@ -427,6 +440,36 @@ mod tests {
     use mcap::{Compression, WriteOptions};
 
     use super::*;
+
+    #[test]
+    fn a_chunk_index_with_an_uneven_map_is_checked_where_it_is_read() {
+        let mut body = vec![0; 32];
+        body.extend(8u32.to_le_bytes());
+        body.extend([0; 10]);
+        body.extend([0; 6]);
+        body.extend([0, 0]);
+        body.extend(0xffff_0000_u32.to_le_bytes());
+        let error = parse(op::CHUNK_INDEX, &body).unwrap_err();
+        assert!(matches!(error, McapError::UnexpectedEof), "{error:?}");
+    }
+
+    #[test]
+    fn a_text_map_ending_after_a_key_still_has_its_value_checked() {
+        let mut body = vec![0; 4];
+        body.extend(4u32.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        body.extend(u32::MAX.to_le_bytes());
+        let error = parse(op::METADATA, &body).unwrap_err();
+        assert!(matches!(error, McapError::UnexpectedEof), "{error:?}");
+    }
+
+    #[test]
+    fn a_metadata_index_claiming_a_huge_name_is_cut_short() {
+        let mut body = vec![0; 16];
+        body.extend(u32::MAX.to_le_bytes());
+        let error = parse(op::METADATA_INDEX, &body).unwrap_err();
+        assert!(matches!(error, McapError::UnexpectedEof), "{error:?}");
+    }
 
     fn sample(options: WriteOptions) -> Vec<u8> {
         let mut writer = options
