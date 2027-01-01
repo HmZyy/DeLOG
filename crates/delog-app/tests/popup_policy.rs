@@ -821,9 +821,9 @@ fn data_export_rejects_stale_fields_before_opening_save_dialog() {
 #[test]
 fn export_picker_controls_scrollbars_divider_and_add_hitbox_are_stable() {
     let dialog_body = between(DATA_EXPORT_SOURCE, "pub fn dialog_ui(", "pub const MODES");
-    let format = dialog_body.find("ui.label(\"Format:\")").unwrap();
-    let range = dialog_body.find("ui.label(\"Range:\")").unwrap();
-    let resample = dialog_body.find("ui.label(\"Resample:\")").unwrap();
+    let format = dialog_body.find("dialog::field(ui, \"Format\"").unwrap();
+    let range = dialog_body.find("dialog::field(ui, \"Range\"").unwrap();
+    let resample = dialog_body.find("dialog::field(ui, \"Resample\"").unwrap();
     let picker = dialog_body
         .find("field_picker_ui(ui, state, available)")
         .unwrap();
@@ -915,17 +915,17 @@ fn writing_exports_report_progress_and_stay_cancellable() {
 }
 
 #[test]
-fn export_footer_keeps_cancel_left_and_export_right() {
+fn export_footer_uses_the_shared_button_row() {
     let actions = between(
         DATA_EXPORT_SOURCE,
         "Panel::bottom(\"data_export_actions\")",
         "CentralPanel::default()",
     );
-    let cancel = actions.find("ui.button(\"Cancel\")").unwrap();
-    let right_layout = actions.find("Layout::right_to_left").unwrap();
+    let row = actions.find("dialog::actions(").unwrap();
     let export = actions.find("state.format.action_label()").unwrap();
+    let cancel = actions.find("dialog::secondary(ui, \"Cancel\")").unwrap();
 
-    assert!(cancel < right_layout && right_layout < export);
+    assert!(row < export && export < cancel);
 }
 
 #[test]

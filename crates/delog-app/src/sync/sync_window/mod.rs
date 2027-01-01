@@ -1721,22 +1721,17 @@ impl SyncWindow {
         if !self.confirm_discard {
             return;
         }
-        egui::Window::new("Discard synchronization changes?")
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label("Your synchronization changes have not been applied.");
-                ui.horizontal(|ui| {
-                    if ui.button("Discard changes").clicked() {
-                        self.confirm_discard = false;
-                        self.open = false;
-                    }
-                    if ui.button("Keep editing").clicked() {
-                        self.confirm_discard = false;
-                        self.open = true;
-                    }
-                });
-            });
+        let decision = crate::ui::dialog::Confirm {
+            title: "Discard synchronization changes?",
+            message: "Your synchronization changes have not been applied.",
+            confirm: "Discard changes",
+            cancel: "Keep editing",
+        }
+        .show(ctx);
+        if let Some(discard) = decision {
+            self.confirm_discard = false;
+            self.open = !discard;
+        }
     }
 }
 

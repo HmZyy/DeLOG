@@ -14,6 +14,7 @@ use delog_core::parse_ctl::CancelToken;
 use delog_core::snapshot::StoreSnapshot;
 
 use crate::plotting::browser::BrowserModel;
+use crate::ui::dialog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportFormat {
@@ -431,7 +432,7 @@ fn field_picker_ui(
                     pane_size,
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.heading("Available fields");
+                        ui.strong("Available fields");
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.search)
@@ -515,7 +516,7 @@ fn field_picker_ui(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.heading(format!("Selected fields ({})", state.selected.len()));
+                            ui.strong(format!("Selected fields ({})", state.selected.len()));
                             if ui.button("Clear").clicked() {
                                 clear = true;
                             }
@@ -582,9 +583,9 @@ pub fn dialog_ui(
     full: (i64, i64),
 ) -> Option<DataExportRequest> {
     let mut request = None;
-    let mut open = state.open;
     egui::Window::new("Export Data")
-        .open(&mut open)
+        .title_bar(false)
+        .frame(dialog::frame(ctx))
         .collapsible(false)
         .resizable([true, true])
         .default_width(760.0)
@@ -595,22 +596,20 @@ pub fn dialog_ui(
                 .frame(egui::Frame::NONE)
                 .show_separator_line(false)
                 .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Format:");
+                    dialog::header(ui, "Export Data", "");
+                    dialog::field(ui, "Format", |ui| {
                         let mut format = state.format;
-                        ui.radio_value(&mut format, ExportFormat::Csv, "CSV");
-                        ui.radio_value(&mut format, ExportFormat::Parquet, "Parquet");
+                        ui.selectable_value(&mut format, ExportFormat::Csv, "CSV");
+                        ui.selectable_value(&mut format, ExportFormat::Parquet, "Parquet");
                         if format != state.format {
                             state.set_format(format, available);
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Range:");
-                        ui.radio_value(&mut state.visible_range, true, "Visible window");
-                        ui.radio_value(&mut state.visible_range, false, "Full");
+                    dialog::field(ui, "Range", |ui| {
+                        ui.selectable_value(&mut state.visible_range, true, "Visible window");
+                        ui.selectable_value(&mut state.visible_range, false, "Full");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Resample:");
+                    dialog::field(ui, "Resample", |ui| {
                         ui.add_enabled_ui(state.format == ExportFormat::Csv, |ui| {
                             egui::ComboBox::from_id_salt("data_export_mode")
                                 .selected_text(MODES[state.mode_ix])
@@ -620,7 +619,7 @@ pub fn dialog_ui(
                                     }
                                 });
                             if state.mode_ix == 2 {
-                                ui.label("dt (s):");
+                                ui.label("dt (s)");
                                 ui.add(
                                     egui::DragValue::new(&mut state.dt_s)
                                         .speed(0.001)
@@ -629,32 +628,24 @@ pub fn dialog_ui(
                             }
                         });
                         if state.format == ExportFormat::Parquet {
-                            ui.label("Native samples per topic");
+                            dialog::hint(ui, "Native samples per topic");
                         }
                     });
-                    ui.separator();
+                    ui.add_space(8.0);
                 });
 
             egui::Panel::bottom("data_export_actions")
                 .frame(egui::Frame::NONE)
                 .show_separator_line(false)
                 .show_inside(ui, |ui| {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
+                    dialog::actions(ui, |ui| {
+                        let ready = !state.selected.is_empty();
+                        if dialog::primary(ui, ready, state.format.action_label()).clicked() {
+                            request = state.request(visible, full);
+                        }
+                        if dialog::secondary(ui, "Cancel").clicked() {
                             state.open = false;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !state.selected.is_empty(),
-                                    egui::Button::new(state.format.action_label()),
-                                )
-                                .clicked()
-                            {
-                                request = state.request(visible, full);
-                            }
-                        });
                     });
                 });
 
@@ -664,7 +655,6 @@ pub fn dialog_ui(
                     let _ = field_picker_ui(ui, state, available);
                 });
         });
-    state.open = open && state.open;
     request
 }
 
@@ -674,11 +664,15 @@ pub fn progress_ui(ctx: &egui::Context, active: &[ActiveExport]) {
     }
 
     egui::Window::new("Exporting data")
+        .title_bar(false)
+        .frame(dialog::frame(ctx))
         .collapsible(false)
         .resizable(false)
         .default_pos(ctx.content_rect().center())
         .pivot(egui::Align2::CENTER_CENTER)
         .show(ctx, |ui| {
+            dialog::fixed_width(ui, dialog::NARROW);
+            dialog::header(ui, "Exporting data", "");
             for active in active {
                 ui.horizontal(|ui| {
                     ui.add(
