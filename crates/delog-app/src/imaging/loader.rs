@@ -63,7 +63,7 @@ pub struct FrameJob {
 }
 
 pub type FrameResult = Result<Arc<Picture>, FrameError>;
-type Load = dyn Fn(&FrameJob) -> Result<Picture, FrameError> + Send + Sync;
+pub(crate) type Load = dyn Fn(&FrameJob) -> Result<Picture, FrameError> + Send + Sync;
 
 struct State {
     cache: FrameCache,
@@ -91,7 +91,7 @@ impl FrameLoader {
         Self::with_load(ctx, Box::new(load))
     }
 
-    fn with_load(ctx: egui::Context, load: Box<Load>) -> Self {
+    pub(crate) fn with_load(ctx: egui::Context, load: Box<Load>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 cache: FrameCache::new(CACHE_BYTES),
@@ -127,11 +127,21 @@ impl FrameLoader {
         if same && (known || state.waiting.iter().any(is_waiting)) {
             return;
         }
-        state.waiting.retain(|(id, _)| *id != pane);
         state.nearby.retain(|(id, _)| *id != pane);
+        let slot = state.waiting.iter().position(|(id, _)| *id == pane);
         if !known {
-            state.waiting.push_back((pane, job));
-        } else if let Some(Ok(picture)) = state.cache.get(&job.key) {
+            match slot {
+                Some(slot) => state.waiting[slot].1 = job,
+                None => state.waiting.push_back((pane, job)),
+            }
+            drop(state);
+            self.shared.wake.notify_all();
+            return;
+        }
+        if let Some(slot) = slot {
+            state.waiting.remove(slot);
+        }
+        if let Some(Ok(picture)) = state.cache.get(&job.key) {
             state.queue_nearby(pane, &job, picture.rgba.len());
         }
         drop(state);
@@ -140,6 +150,10 @@ impl FrameLoader {
 
     pub fn get(&self, key: &FrameKey) -> Option<FrameResult> {
         self.shared.lock().cache.get(key)
+    }
+
+    pub fn late_frame(&self, key: &FrameKey, shown: usize) -> Option<(usize, Arc<Picture>)> {
+        self.shared.lock().cache.newest_between(key, shown)
     }
 
     pub fn retry(&mut self, key: &FrameKey) {
@@ -484,5 +498,50 @@ mod tests {
         file.write_all(&[9; 8]).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(load(&job), Err(FrameError::Changed));
+    }
+
+    #[test]
+    fn a_late_frame_is_the_newest_finished_one_not_yet_shown() {
+        let (mut loader, _, _) = gated(CACHE_BYTES / 4 + 1);
+        for index in [10, 12, 20] {
+            loader.want(1, job(0, index));
+            wait_for("the frame", || loader.get(&job(0, index).key).is_some());
+        }
+        let late = |wanted, shown| {
+            let found = loader.late_frame(&job(0, wanted).key, shown);
+            found.map(|(index, _)| index)
+        };
+        assert_eq!(late(19, 9), Some(12));
+        assert_eq!(late(12, 9), Some(10));
+        assert_eq!(late(900, 9), Some(20), "however far behind it is");
+        assert_eq!(late(19, 12), None, "nothing newer than the one on screen");
+        assert_eq!(late(5, 18), None, "never a frame from after the playhead");
+    }
+
+    #[test]
+    fn every_pane_gets_its_turn_while_all_of_them_keep_moving() {
+        let (mut loader, log, gate) = gated(CACHE_BYTES / 4 + 1);
+        let hold = gate.lock().unwrap();
+        loader.want(8, job(8, 0));
+        loader.want(9, job(9, 0));
+        wait_for("both workers to be busy", || log.lock().unwrap().len() == 2);
+        for index in 1..=5 {
+            loader.want(1, job(1, index));
+            loader.want(2, job(2, index));
+        }
+        let order = |loader: &FrameLoader| -> Vec<_> {
+            let state = loader.shared.lock();
+            state
+                .waiting
+                .iter()
+                .map(|(p, j)| (*p, j.key.index))
+                .collect()
+        };
+        assert_eq!(order(&loader), [(1, 5), (2, 5)]);
+        loader.shared.lock().waiting.pop_front();
+        loader.want(1, job(1, 6));
+        loader.want(2, job(2, 6));
+        assert_eq!(order(&loader), [(2, 6), (1, 6)]);
+        drop(hold);
     }
 }
