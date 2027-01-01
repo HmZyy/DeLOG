@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::images::ImageTopic;
 use crate::time::{TimestampUs, effective_time_us};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +49,7 @@ pub struct SourceEntry {
 pub struct SourceMetadata {
     pub params: Vec<SourceParam>,
     pub auto_markers: Vec<AutoMarker>,
+    pub images: Vec<ImageTopic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,7 +442,7 @@ impl IdentityRegistry {
 
 impl SourceMetadata {
     pub fn is_empty(&self) -> bool {
-        self.params.is_empty() && self.auto_markers.is_empty()
+        self.params.is_empty() && self.auto_markers.is_empty() && self.images.is_empty()
     }
 }
 
@@ -702,6 +704,7 @@ mod tests {
                 level: Some(6),
                 text: "armed".to_owned(),
             }],
+            ..SourceMetadata::default()
         };
 
         assert!(ids.source(source).unwrap().meta.is_empty());

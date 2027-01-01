@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod export;
 pub mod field_view;
 pub mod identity;
+pub mod images;
 pub mod ingest;
 pub mod ingestor;
 pub mod mem;
