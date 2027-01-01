@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use crate::ingest::proto_schema::{PendingSchema, SchemaPrompter};
 use delog_core::diagnostics::{Diag, DiagRecord, DiagnosticHub, Severity};
 use delog_core::identity::SourceId;
 use delog_core::ingest::{
@@ -18,6 +19,7 @@ use delog_core::ingestor::{IngestObserver, Ingestor};
 use delog_core::metrics::MetricsRegistry;
 use delog_core::parse_ctl::{CancelToken, ParseCtl};
 use delog_core::snapshot::{DataStore, StoreSnapshot};
+use delog_parsers::mcap::SchemaProvider;
 use delog_parsers::{
     ArduPilotParser, Detection, LogParser, McapParser, ParquetParser, ParseError, ParserRegistry,
     SNIFF_HEAD_LEN, TlogParser, ULogParser,
@@ -136,6 +138,8 @@ pub struct Session {
     sender: IngestSender,
     metrics: Arc<MetricsRegistry>,
     registry: Arc<ParserRegistry>,
+    schema_prompter: Arc<SchemaPrompter>,
+    schema_requests: std::sync::mpsc::Receiver<PendingSchema>,
     loads: Loads,
     #[cfg(test)]
     load_terminals: LoadTerminals,
@@ -189,11 +193,15 @@ impl Session {
         registry.register(Arc::new(ParquetParser));
         registry.register(Arc::new(McapParser));
 
+        let (schema_prompter, schema_requests) = SchemaPrompter::new(ctx.clone());
+
         Self {
             store,
             sender,
             metrics,
             registry: Arc::new(registry),
+            schema_prompter: Arc::new(schema_prompter),
+            schema_requests,
             loads,
             #[cfg(test)]
             load_terminals,
@@ -372,6 +380,7 @@ impl Session {
         let cancel = CancelToken::new();
         let sender = self.sender.clone();
         let registry = Arc::clone(&self.registry);
+        let schemas = Arc::clone(&self.schema_prompter);
         let metrics = Arc::clone(&self.metrics);
         let ctx = self.ctx.clone();
         let worker_cancel = cancel.clone();
@@ -390,6 +399,7 @@ impl Session {
                         &sender,
                         worker_cancel,
                         parser_name.as_deref(),
+                        schemas.as_ref(),
                     );
                 }
                 ctx.request_repaint();
@@ -401,6 +411,10 @@ impl Session {
             cancel,
             handle: Some(handle),
         });
+    }
+
+    pub fn take_schema_request(&self) -> Option<PendingSchema> {
+        self.schema_requests.try_recv().ok()
     }
 
     pub fn cancel_all(&self) {
@@ -480,6 +494,7 @@ fn run_parse(
     sender: &IngestSender,
     cancel: CancelToken,
     forced: Option<&str>,
+    schemas: &dyn SchemaProvider,
 ) {
     let mut sink = sender.file_sink();
     let mut file = match File::open(path) {
@@ -493,7 +508,6 @@ fn run_parse(
             return;
         }
     };
-    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
 
     if let Some(name) = forced {
         let Some(parser) = registry.by_name(name) else {
@@ -503,7 +517,7 @@ fn run_parse(
             ));
             return;
         };
-        run_with_parser(file, label, parser, sender, &mut sink, cancel, total);
+        run_with_parser(file, label, parser, sender, &mut sink, cancel, schemas);
         return;
     }
 
@@ -542,7 +556,7 @@ fn run_parse(
         }
     };
 
-    run_with_parser(file, label, parser, sender, &mut sink, cancel, total);
+    run_with_parser(file, label, parser, sender, &mut sink, cancel, schemas);
 }
 
 fn run_with_parser(
@@ -552,11 +566,12 @@ fn run_with_parser(
     sender: &IngestSender,
     sink: &mut ChannelSink,
     cancel: CancelToken,
-    total: u64,
+    schemas: &dyn SchemaProvider,
 ) {
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let source = sink.open_source(label, SourceKind::File);
     let ctl = ParseCtl::new(cancel, source, total).with_label(label);
-    match parser.parse(Box::new(file), sink, &ctl) {
+    match parser.parse_interactive(Box::new(file), sink, &ctl, schemas) {
         Ok(_) => {}
         Err(ParseError::Setup { detail }) => {
             sender.remove_source(source);

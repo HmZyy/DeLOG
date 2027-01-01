@@ -493,6 +493,7 @@ pub struct DelogApp {
     exported_kml: mpsc::Receiver<Result<String, String>>,
     exported_kml_tx: mpsc::Sender<Result<String, String>>,
     message_popups: Vec<crate::ui::message_popup::MessagePopup>,
+    schema_dialog: crate::ingest::proto_schema::SchemaDialog,
     exported_profiling: mpsc::Receiver<ProfilingExportResult>,
     exported_profiling_tx: mpsc::Sender<ProfilingExportResult>,
     data_export: crate::export::data_export::DataExportState,
@@ -662,6 +663,7 @@ impl DelogApp {
             exported_kml,
             exported_kml_tx,
             message_popups: Vec::new(),
+            schema_dialog: crate::ingest::proto_schema::SchemaDialog::default(),
             exported_profiling,
             exported_profiling_tx,
             data_export: crate::export::data_export::DataExportState::default(),
@@ -3704,6 +3706,10 @@ impl eframe::App for DelogApp {
         if self.show_about {
             self.show_about = crate::ui::about::show(ui.ctx());
         }
+        while let Some(pending) = self.session.take_schema_request() {
+            self.schema_dialog.push(pending);
+        }
+        self.schema_dialog.ui(ui.ctx());
         crate::ui::message_popup::show_all(&mut self.message_popups, ui.ctx());
         let settings_before = self
             .settings_dialog
