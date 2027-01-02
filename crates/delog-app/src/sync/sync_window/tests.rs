@@ -1415,3 +1415,21 @@ fn default_fields_dialog_has_room_for_full_topic_and_field_names() {
         );
     }
 }
+
+#[test]
+fn reset_all_tracks_offset_edits_even_on_excluded_sources() {
+    let mut sync = SyncWindow::open(&fixture_snapshot()).unwrap();
+    let target = sync.included_ids()[1];
+    assert!(!sync.can_reset_all());
+    sync.set_input(target, "bad").unwrap();
+    assert!(sync.can_reset_all());
+    sync.reset_one(target).unwrap();
+    assert!(!sync.can_reset_all());
+    sync.set_draft_offset(target, 42).unwrap();
+    assert!(sync.can_reset_all());
+    sync.set_included(target, false).unwrap();
+    assert!(!sync.is_dirty());
+    assert!(sync.can_reset_all());
+    sync.reset_all();
+    assert!(!sync.can_reset_all());
+}

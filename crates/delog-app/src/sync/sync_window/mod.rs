@@ -495,6 +495,12 @@ pub struct SourceSync {
     pub input: OffsetInput,
 }
 
+impl SourceSync {
+    fn has_offset_edit(&self) -> bool {
+        !self.input.valid || self.draft_offset_us != self.baseline_offset_us
+    }
+}
+
 pub struct SyncWindow {
     defaults: Vec<SyncField>,
     defaults_draft: Option<Vec<SyncField>>,
@@ -740,9 +746,13 @@ impl SyncWindow {
         self.source(id)?.draft_offset_us.checked_sub(reference)
     }
     pub fn is_dirty(&self) -> bool {
-        self.sources.iter().any(|item| {
-            item.included && (!item.input.valid || item.draft_offset_us != item.baseline_offset_us)
-        })
+        self.sources
+            .iter()
+            .any(|item| item.included && item.has_offset_edit())
+    }
+
+    fn can_reset_all(&self) -> bool {
+        self.sources.iter().any(SourceSync::has_offset_edit)
     }
     pub fn controls(&self, id: SourceId) -> SourceControls {
         SourceControls {
@@ -1145,11 +1155,11 @@ impl SyncWindow {
                     self.defaults_draft
                         .get_or_insert_with(|| self.defaults.clone());
                 }
-                if ui.button("Reset all").clicked() {
+                if ui
+                    .add_enabled(self.can_reset_all(), egui::Button::new("Reset all"))
+                    .clicked()
+                {
                     self.reset_all();
-                }
-                if ui.button("Reset zoom").clicked() {
-                    self.fit_selected_plots(snapshot);
                 }
             });
         });
