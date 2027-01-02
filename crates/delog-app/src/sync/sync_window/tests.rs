@@ -1517,3 +1517,60 @@ fn source_rows_align_long_offsets_under_one_header() {
         }
     }
 }
+
+#[test]
+fn source_names_show_one_tooltip_whether_truncated_or_not() {
+    let names = [
+        "short",
+        "a long source name that cannot fit in the source column",
+    ];
+    let snapshot = multi_source_fixture(&[
+        (names[0], &[1, 2], &[0.0, 1.0]),
+        (names[1], &[1, 2], &[0.0, 1.0]),
+    ]);
+    let mut sync = SyncWindow::open(&snapshot).unwrap();
+    for name in names {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut render = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(900.0);
+                    sync.source_rows(ui, &snapshot);
+                },
+            )
+        };
+        let row = render(vec![]);
+        let pos = row
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        render(vec![egui::Event::PointerMoved(pos)]);
+        render(vec![]); // Allow the tooltip to measure its contents.
+        let hovered = render(vec![]);
+        let count = hovered
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape,
+                    egui::epaint::Shape::Text(t) if t.galley.text() == name
+                )
+            })
+            .count();
+        assert_eq!(count, 2, "expected the row and one tooltip for {name}");
+    }
+}

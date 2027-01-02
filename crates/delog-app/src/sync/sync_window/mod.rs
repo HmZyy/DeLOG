@@ -1297,8 +1297,12 @@ impl SyncWindow {
                             }
                             components::color_swatch(ui, egui_trace_color(index), 10.0);
                             let name = source_label(snapshot, id);
-                            ui.add(egui::Label::new(&name).truncate())
-                                .on_hover_text(name);
+                            ui.add(
+                                egui::Label::new(&name)
+                                    .truncate()
+                                    .show_tooltip_when_elided(false),
+                            )
+                            .on_hover_text(name);
                         }
                         1 => {
                             if ui
