@@ -60,11 +60,33 @@ fn default_gpu_block_size_mib() -> u32 {
     DEFAULT_GPU_BLOCK_SIZE_MIB
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncField {
+    pub topic: String,
+    pub field: String,
+}
+
+pub fn altitude_sync_fields() -> Vec<SyncField> {
+    [
+        ("vehicle_global_position[0]", "alt"),
+        ("VFR_HUD", "alt"),
+        ("AHR2", "Alt"),
+    ]
+    .into_iter()
+    .map(|(topic, field)| SyncField {
+        topic: topic.into(),
+        field: field.into(),
+    })
+    .collect()
+}
+
 const DEFAULT_GPU_BLOCK_SIZE_MIB: u32 = 512;
 const MIN_GPU_BLOCK_SIZE_MIB: u32 = 16;
 const MAX_GPU_BLOCK_SIZE_MIB: u32 = 2048;
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "altitude_sync_fields")]
+    pub sync_fields: Vec<SyncField>,
     #[serde(default)]
     pub theme: ThemeChoice,
     #[serde(default)]
@@ -117,6 +139,7 @@ impl Default for UpdateSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            sync_fields: altitude_sync_fields(),
             theme: ThemeChoice::default(),
             render: RenderTuning::default(),
             show_fps: false,

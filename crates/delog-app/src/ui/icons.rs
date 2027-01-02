@@ -81,6 +81,14 @@ pub fn skip_forward() -> ImageSource<'static> {
     egui::include_image!("../../assets/icons/skip-forward.svg")
 }
 
+pub fn arrow_up() -> ImageSource<'static> {
+    egui::include_image!("../../assets/icons/arrow-up.svg")
+}
+
+pub fn arrow_down() -> ImageSource<'static> {
+    egui::include_image!("../../assets/icons/arrow-down.svg")
+}
+
 pub fn arrow_right() -> ImageSource<'static> {
     egui::include_image!("../../assets/icons/arrow-right.svg")
 }

@@ -1,3 +1,5 @@
+mod defaults;
+
 use arrow::datatypes::DataType;
 use delog_cache::{CacheManager, GapBehavior, TraceCache, TraceGeometry};
 use delog_core::identity::{FieldId, SourceId, SourceKind, TopicId};
@@ -6,6 +8,7 @@ use delog_core::time::TimeRange;
 use delog_render::palette;
 use std::sync::Arc;
 
+use crate::config::settings::SyncField;
 use crate::plotting::axes;
 use crate::plotting::compare::CompareMode;
 use crate::plotting::gpu::{self, GpuBridge, PreparedYRange, SyncTrace};
@@ -177,6 +180,7 @@ pub struct SourceControls {
 
 #[derive(Debug, Default)]
 pub struct SyncWindowResponse {
+    pub sync_fields: Option<Vec<SyncField>>,
     pub apply: Option<Vec<(SourceId, i64)>>,
 }
 
@@ -492,6 +496,8 @@ pub struct SourceSync {
 }
 
 pub struct SyncWindow {
+    defaults: Vec<SyncField>,
+    defaults_draft: Option<Vec<SyncField>>,
     pub open: bool,
     sources: Vec<SourceSync>,
     reference: SourceId,
@@ -514,8 +520,8 @@ struct PendingApply {
 }
 
 impl SyncWindow {
-    pub fn open(snapshot: &StoreSnapshot) -> Option<Self> {
-        let sources = eligible_sources(snapshot, true);
+    pub fn open_with_defaults(snapshot: &StoreSnapshot, defaults: &[SyncField]) -> Option<Self> {
+        let sources = eligible_sources(snapshot, true, defaults, &[]);
         if sources.len() < 2 {
             return None;
         }
@@ -523,6 +529,8 @@ impl SyncWindow {
         let active = Some(sources[1].source);
         let mut window = Self {
             open: true,
+            defaults: defaults.to_vec(),
+            defaults_draft: None,
             sources,
             reference,
             active,
@@ -577,15 +585,8 @@ impl SyncWindow {
                 item.field = None;
             }
         }
-        for candidate in eligible_sources(snapshot, false) {
-            if !self
-                .sources
-                .iter()
-                .any(|item| item.source == candidate.source)
-            {
-                self.sources.push(candidate);
-            }
-        }
+        let added = eligible_sources(snapshot, false, &self.defaults, &self.sources);
+        self.sources.extend(added);
         if !self
             .sources
             .iter()
@@ -1120,6 +1121,7 @@ impl SyncWindow {
                 self.open = false;
             }
         }
+        response.sync_fields = self.edit_defaults(ctx, snapshot);
         self.discard_confirmation(ctx);
         response
     }
@@ -1139,6 +1141,10 @@ impl SyncWindow {
             ui.selectable_value(&mut self.mode, CompareMode::Stacked, "Stacked");
             ui.selectable_value(&mut self.mode, CompareMode::Overlay, "Overlay");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Default fields…").clicked() {
+                    self.defaults_draft
+                        .get_or_insert_with(|| self.defaults.clone());
+                }
                 if ui.button("Reset all").clicked() {
                     self.reset_all();
                 }
@@ -2063,15 +2069,48 @@ fn first_available_topic(snapshot: &StoreSnapshot, source: SourceId) -> Option<T
         .or_else(|| topics.first().copied())
 }
 
-fn eligible_sources(snapshot: &StoreSnapshot, included: bool) -> Vec<SourceSync> {
+fn preferred_field(
+    snapshot: &StoreSnapshot,
+    source: SourceId,
+    defaults: &[SyncField],
+) -> Option<(TopicId, FieldId)> {
+    let topics = available_topics(snapshot, source);
+    defaults.iter().find_map(|preferred| {
+        let topic = topics.iter().copied().find(|id| {
+            snapshot
+                .topic(*id)
+                .is_some_and(|t| t.entry.name == preferred.topic)
+        })?;
+        plottable_fields(snapshot, source, topic)
+            .into_iter()
+            .find(|id| snapshot.fields[id.index()].name == preferred.field)
+            .map(|field| (topic, field))
+    })
+}
+
+fn eligible_sources(
+    snapshot: &StoreSnapshot,
+    included: bool,
+    defaults: &[SyncField],
+    existing: &[SourceSync],
+) -> Vec<SourceSync> {
     snapshot
         .sources
         .iter()
         .filter(|source| !source.entry.removed && source.entry.kind == SourceKind::File)
+        .filter(|source| !existing.iter().any(|item| item.source == source.entry.id))
         .map(|source| {
-            let topic = first_available_topic(snapshot, source.entry.id);
-            let field = topic
-                .and_then(|topic| first_plottable_field_in_topic(snapshot, source.entry.id, topic));
+            let id = source.entry.id;
+            let (topic, field) =
+                if let Some((topic, field)) = preferred_field(snapshot, id, defaults) {
+                    (Some(topic), Some(field))
+                } else {
+                    let topic = first_available_topic(snapshot, id);
+                    (
+                        topic,
+                        topic.and_then(|topic| first_plottable_field_in_topic(snapshot, id, topic)),
+                    )
+                };
             let offset = source.entry.offset_us;
             SourceSync {
                 source: source.entry.id,

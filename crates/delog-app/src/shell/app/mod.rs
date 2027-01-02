@@ -2351,7 +2351,10 @@ impl DelogApp {
             AppCommand::Static(id) => match id {
                 CommandId::Open => self.spawn_open_dialog(ctx, None),
                 CommandId::ConnectLive => self.show_connection_dialog = true,
-                CommandId::SyncSources => self.sync_window = SyncWindow::open(snapshot),
+                CommandId::SyncSources => {
+                    self.sync_window =
+                        SyncWindow::open_with_defaults(snapshot, &self.settings.sync_fields);
+                }
                 CommandId::CloseAllSources => {
                     for source in open_source_ids(snapshot) {
                         self.close_source(source);
@@ -3743,6 +3746,16 @@ impl eframe::App for DelogApp {
             }
             let response =
                 sync_window.show(ui.ctx(), &snapshot, &self.gpu, frame, &mut self.caches);
+            if let Some(fields) = response.sync_fields {
+                self.settings.sync_fields = fields;
+                if let Err(err) = crate::config::layout::doc::save_app_settings(&self.settings) {
+                    self.session
+                        .push_diagnostic(delog_core::diagnostics::Diag::error(
+                            "settings-save",
+                            err.to_string(),
+                        ));
+                }
+            }
             if let Some(offsets) = response.apply
                 && self.session.set_source_offsets(offsets).is_err()
             {

@@ -709,10 +709,8 @@ fn file_menu_and_nested_export_keep_the_requested_order() {
 fn source_tools_use_context_availability_and_unified_dispatch() {
     assert!(APP_SOURCE.contains("source.entry.kind == delog_core::identity::SourceKind::File"));
     assert!(COMMANDS_SOURCE.contains("context.offline_source_count < 2"));
-    assert!(
-        APP_SOURCE
-            .contains("CommandId::SyncSources => self.sync_window = SyncWindow::open(snapshot)")
-    );
+    let sync = between(APP_SOURCE, "CommandId::SyncSources => {", "}");
+    assert!(sync.contains("SyncWindow::open_with_defaults(snapshot, &self.settings.sync_fields)"));
     assert!(APP_SOURCE.contains("CommandId::OpenDataFlow => self.dataflow.open = true"));
 }
 

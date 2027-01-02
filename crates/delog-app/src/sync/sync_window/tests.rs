@@ -7,6 +7,13 @@ use delog_core::snapshot::StoreSnapshot;
 use delog_core::store::TopicStore;
 
 use super::*;
+use crate::config::settings::altitude_sync_fields;
+
+impl SyncWindow {
+    fn open(snapshot: &StoreSnapshot) -> Option<Self> {
+        Self::open_with_defaults(snapshot, &altitude_sync_fields())
+    }
+}
 
 fn fixture_snapshot() -> StoreSnapshot {
     let mut identity = IdentityRegistry::new();
@@ -1259,4 +1266,152 @@ fn plot_height_reserves_footer_and_never_grows_with_unbounded_space() {
     assert_eq!(sync_plot_height(800.0), 360.0);
     assert_eq!(sync_plot_height(220.0), 184.0);
     assert_eq!(sync_plot_height(20.0), 1.0);
+}
+
+#[test]
+fn sync_defaults_select_altitude_per_source_and_respect_priority_and_manual_changes() {
+    let mut identity = IdentityRegistry::new();
+    let mut stores = Vec::new();
+    for (label, topic, altitude) in [
+        ("ulog", "vehicle_global_position[0]", "alt"),
+        ("mavlink", "VFR_HUD", "alt"),
+        ("ardupilot", "AHR2", "Alt"),
+    ] {
+        let source = identity.add_source_with_kind(label, SourceKind::File);
+        for (name, fields) in [("DATA", vec!["value"]), (topic, vec!["lat", altitude])] {
+            let id = identity.add_topic(source, name).unwrap();
+            let schema = TopicSchema::new(
+                name,
+                fields.into_iter().map(|field| {
+                    identity.add_field(id, field).unwrap();
+                    FieldSchema::new(field, DataType::Float64, None::<String>, 1.0).unwrap()
+                }),
+            )
+            .unwrap();
+            stores.push((id, Arc::new(TopicStore::new(Arc::new(schema)))));
+        }
+    }
+    let snapshot = StoreSnapshot::from_registry(&identity, stores, 0).unwrap();
+    let mut sync = SyncWindow::open(&snapshot).unwrap();
+    for (source, expected) in sync.sources.iter().zip(altitude_sync_fields()) {
+        assert_eq!(
+            topic_label(&snapshot, source.topic.unwrap()),
+            expected.topic
+        );
+        assert_eq!(
+            field_label(&snapshot, source.field.unwrap()),
+            expected.field
+        );
+    }
+    let source = sync.sources[0].source;
+    let fallback = first_available_topic(&snapshot, source).unwrap();
+    sync.set_topic(&snapshot, source, fallback).unwrap();
+    sync.reconcile(&snapshot);
+    assert_eq!(sync.sources[0].topic, Some(fallback));
+
+    let mut custom = altitude_sync_fields();
+    custom.insert(
+        0,
+        SyncField {
+            topic: "vehicle_global_position[0]".into(),
+            field: "lat".into(),
+        },
+    );
+    custom.insert(
+        0,
+        SyncField {
+            topic: "DATA".into(),
+            field: "missing".into(),
+        },
+    );
+    let sync = SyncWindow::open_with_defaults(&snapshot, &custom).unwrap();
+    assert_eq!(
+        field_label(&snapshot, sync.sources[0].field.unwrap()),
+        "lat"
+    );
+    assert_eq!(
+        field_label(&snapshot, sync.sources[1].field.unwrap()),
+        "alt"
+    );
+    let sync = SyncWindow::open_with_defaults(&snapshot, &[]).unwrap();
+    assert_eq!(sync.sources[0].topic, Some(fallback));
+}
+
+#[test]
+fn old_settings_get_altitude_defaults_and_saved_lists_can_be_empty() {
+    use crate::config::settings::AppSettings;
+    let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(settings.sync_fields, altitude_sync_fields());
+    assert_eq!(settings.sync_fields.len(), 3);
+    settings.sync_fields.reverse();
+    for _ in 0..2 {
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.sync_fields, settings.sync_fields);
+        settings.sync_fields.clear();
+    }
+}
+
+#[test]
+fn default_fields_dialog_has_room_for_full_topic_and_field_names() {
+    let snapshot = fixture_snapshot();
+    let mut sync = SyncWindow::open(&snapshot).unwrap();
+    sync.defaults_draft = Some(altitude_sync_fields());
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    let mut render = || {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            sync.edit_defaults(ui.ctx(), &snapshot);
+        })
+    };
+    render(); // Size the modal before inspecting the painted inputs.
+    let output = render();
+    let position = |label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+    assert!(position("Add current selections").y < position("Topic").y);
+    assert!((position("Topic").y - position("Field").y).abs() <= 1.0);
+    assert!((position("Field").x + 8.0 - position("alt").x).abs() <= 1.0);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::epaint::Shape::Text(text) if text.galley.text() == "Add field" && text.galley.rows.len() == 1
+    )), "Add field must fit on one line");
+    assert!(position("Add field").y > position("AHR2").y);
+    assert!(position("Save defaults").y > position("Add field").y);
+    assert!(position("Save defaults").x > position("Cancel").x);
+    for (name, min_width) in [("vehicle_global_position[0]", 240.0), ("alt", 140.0)] {
+        let (clip, text) = output
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::epaint::Shape::Text(text) = &s.shape else {
+                    return None;
+                };
+                (text.galley.text() == name).then_some((s.clip_rect, text))
+            })
+            .expect("default name should be visible");
+        let input = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.contains(text.pos) && r.rect.height() < 50.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("input background");
+        assert!(input.width() >= min_width, "{name} input {input:?}");
+        assert!(
+            text.pos.x + text.galley.size().x <= clip.right() + 1.0,
+            "{name} is clipped"
+        );
+    }
 }
