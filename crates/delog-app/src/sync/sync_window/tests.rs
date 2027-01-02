@@ -1457,3 +1457,63 @@ fn reset_all_tracks_offset_edits_even_on_excluded_sources() {
     sync.reset_all();
     assert!(!sync.can_reset_all());
 }
+
+#[test]
+fn source_rows_align_long_offsets_under_one_header() {
+    let snapshot = multi_source_fixture(&[
+        ("00000124", &[1, 2], &[0.0, 1.0]),
+        ("2026-12-01 11-45-36", &[1, 2], &[0.0, 1.0]),
+    ]);
+    let mut sync = SyncWindow::open(&snapshot).unwrap();
+    let [a, b] = sync.included_ids().try_into().unwrap();
+    sync.set_draft_offset(b, -1796124104433887).unwrap();
+    sync.set_reference(b).unwrap();
+    assert_eq!(sync.relative_offset(a), Some(1796124104433887));
+    assert_eq!(sync.relative_offset(b), Some(0));
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    for width in [720.0, 900.0, 1066.0] {
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(width);
+            egui::ScrollArea::both()
+                .max_height(180.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    sync.source_rows(ui, &snapshot);
+                });
+        });
+        let labels = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == name => {
+                        Some((t.pos, t.galley.size(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::epaint::Shape::LineSegment {points, stroke}
+                    if !stroke.is_empty() && points[0].distance(points[1]) >= 26.0
+            )),
+            "source table should have no visible dividers"
+        );
+        let offsets = labels("-1796124104433887");
+        assert_eq!(offsets.len(), 1);
+        let (pos, size, clip) = offsets[0];
+        assert!((pos.x - labels("0")[0].0.x).abs() <= 1.0);
+        assert!(
+            pos.x + size.x <= clip.right() + 1.0,
+            "offset clipped at {width}: {pos:?} {size:?} {clip:?}"
+        );
+        assert_eq!(labels("Offset (µs)").len(), 1);
+        for name in ["DATA", "value"] {
+            let cells = labels(name);
+            assert_eq!(cells.len(), 2);
+            assert_eq!(cells[0].0.x, cells[1].0.x);
+        }
+    }
+}

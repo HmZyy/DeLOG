@@ -18,6 +18,7 @@ use crate::sync::sync_alignment::{
     target_offset_us,
 };
 use crate::ui::fuzzy::fuzzy_match_score;
+use crate::ui::{components, dialog, icons};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OffsetParseError {
@@ -1113,7 +1114,7 @@ impl SyncWindow {
             .show(ctx, |ui| {
                 self.toolbar(ui, snapshot, &mut response);
                 ui.separator();
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
                     .id_salt("sync-source-rows")
                     .max_height(180.0)
                     .auto_shrink([false, true])
@@ -1234,199 +1235,287 @@ impl SyncWindow {
     }
 
     fn source_rows(&mut self, ui: &mut egui::Ui, snapshot: &StoreSnapshot) {
-        let ids: Vec<_> = self.sources.iter().map(|item| item.source).collect();
-        for (index, id) in ids.into_iter().enumerate() {
-            let Some(item) = self.source(id) else {
-                continue;
-            };
+        // Only the source table uses this scroll area’s local style.
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let measure = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.into(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+                .ceil()
+        };
+        let active_width = measure("Active") + 20.0;
+        let reference_width = measure("Reference") + 20.0;
+        // Allow a signed 64-bit microsecond offset, the reset button and cell padding.
+        let offset_width =
+            measure("-0000000000000000000") + 16.0 + 16.0 + 30.0 + ui.spacing().item_spacing.x;
+        let mut widths = [
+            132.0,
+            active_width,
+            reference_width,
+            100.0,
+            100.0,
+            84.0,
+            offset_width,
+        ];
+        let extra = (ui.available_width() - widths.iter().sum::<f32>()).max(0.0);
+        for (width, share) in widths.iter_mut().zip([0.25, 0.0, 0.0, 0.2, 0.35, 0.2, 0.0]) {
+            *width += extra * share;
+        }
+        dialog::table_header(
+            ui,
+            &widths,
+            &[
+                "Source",
+                "Active",
+                "Reference",
+                "Search",
+                "Topic",
+                "Field",
+                "Offset (µs)",
+            ],
+        );
+        for index in 0..self.sources.len() {
+            let item = &self.sources[index];
+            let id = item.source;
             let mut included = item.included;
-            let mut active = self.active == Some(id);
-            let mut reference = self.reference == id;
-            let mut topic = item.topic;
-            let mut field = item.field;
-            let previous_field = item.field;
-            let mut search = item.search.clone();
-            let mut input = item.input.text.clone();
-            let movable = self.controls(id).movable;
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut included, "").changed() {
-                    let _ = self.set_included(id, included);
-                }
-                if ui.radio(active, "Active").clicked() {
-                    active = self.set_active(id).is_ok();
-                }
-                if ui.radio(reference, "Reference").clicked() {
-                    let _ = self.set_reference(id);
-                    reference = true;
-                }
-                ui.colored_label(egui_trace_color(index), "■");
-                ui.label(source_label(snapshot, id));
-                ui.add_enabled_ui(included, |ui| {
-                    let search_response = ui.add(
-                        egui::TextEdit::singleline(&mut search)
-                            .hint_text("Find topic/field…")
-                            .desired_width(150.0),
-                    );
-                    let search_changed = search_response.changed();
-                    if let Some(item) = self.source_mut(id) {
-                        item.search = search.clone();
+            ui.push_id(id.0, |ui| {
+                dialog::table_row(ui, 34.0, &widths, |ui, column| {
+                    if !included && column != 0 {
+                        ui.disable();
                     }
-                    let results = field_search_results(snapshot, id, search.trim());
-                    let popup_id = search_response.id.with("results");
-                    let set_open = if search.trim().is_empty() {
-                        Some(egui::SetOpenCommand::Bool(false))
-                    } else if search_changed
-                        || search_response.clicked()
-                        || search_response.has_focus()
-                    {
-                        Some(egui::SetOpenCommand::Bool(true))
-                    } else {
-                        None
-                    };
-                    let highlight_id = search_response.id.with("highlight");
-                    let mut selected = None;
-                    egui::Popup::from_response(&search_response)
-                        .id(popup_id)
-                        .open_memory(set_open)
-                        .width(280.0)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| {
-                            let mut highlighted = if search_changed {
-                                0
-                            } else {
-                                ui.memory_mut(|memory| {
-                                    memory.data.get_temp::<usize>(highlight_id).unwrap_or(0)
-                                })
-                            };
-                            if results.is_empty() {
-                                ui.weak(crate::ui::empty::no_matching("fields"));
-                                return;
+                    match column {
+                        0 => {
+                            if ui
+                                .checkbox(&mut included, "")
+                                .on_hover_text("Include source")
+                                .changed()
+                            {
+                                let _ = self.set_included(id, included);
                             }
-                            highlighted = highlighted.min(results.len() - 1);
-                            if ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                            }) {
-                                highlighted = (highlighted + 1).min(results.len() - 1);
-                            }
-                            if ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
-                            }) {
-                                highlighted = highlighted.saturating_sub(1);
-                            }
-                            if ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            }) {
-                                selected = Some(results[highlighted].clone());
-                            }
-                            ui.memory_mut(|memory| {
-                                memory.data.insert_temp(highlight_id, highlighted)
-                            });
-                            egui::ScrollArea::vertical()
-                                .max_height(220.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    for (result_index, result) in results.iter().enumerate() {
-                                        let response = ui.selectable_label(
-                                            result_index == highlighted,
-                                            &result.label,
-                                        );
-                                        if result_index == highlighted {
-                                            response.scroll_to_me(Some(egui::Align::Center));
-                                        }
-                                        if response.clicked() {
-                                            selected = Some(result.clone());
-                                        }
-                                    }
-                                });
-                        });
-                    if let Some(result) = selected
-                        && self.select_search_result(id, result).is_ok()
-                    {
-                        topic = self.source(id).and_then(|item| item.topic);
-                        field = self.source(id).and_then(|item| item.field);
-                        search.clear();
-                        egui::Popup::close_id(ui.ctx(), popup_id);
-                    }
-                    let previous_topic = topic;
-                    egui::ComboBox::from_id_salt(("sync-topic", id.0))
-                        .selected_text(topic.map_or_else(
-                            || "Select topic".to_owned(),
-                            |topic| topic_label(snapshot, topic),
-                        ))
-                        .show_ui(ui, |ui| {
-                            let candidates = available_topics(snapshot, id);
-                            if candidates.is_empty() {
-                                ui.weak(crate::ui::empty::no_items("topics"));
-                            }
-                            for candidate in candidates {
-                                ui.selectable_value(
-                                    &mut topic,
-                                    Some(candidate),
-                                    topic_label(snapshot, candidate),
-                                );
-                            }
-                        });
-                    if topic != previous_topic
-                        && let Some(topic) = topic
-                        && self.set_topic(snapshot, id, topic).is_ok()
-                    {
-                        field = self.source(id).and_then(|item| item.field);
-                    }
-                    egui::ComboBox::from_id_salt(("sync-field", id.0))
-                        .selected_text(field.map_or_else(
-                            || "Select field".to_owned(),
-                            |f| field_label(snapshot, f),
-                        ))
-                        .show_ui(ui, |ui| {
-                            let candidates = topic
-                                .map(|topic| plottable_fields(snapshot, id, topic))
-                                .unwrap_or_default();
-                            if candidates.is_empty() {
-                                ui.weak(crate::ui::empty::no_items("fields"));
-                            }
-                            for candidate in candidates {
-                                ui.selectable_value(
-                                    &mut field,
-                                    Some(candidate),
-                                    field_label(snapshot, candidate),
-                                );
-                            }
-                        });
-                });
-                if let Some(item) = self.source_mut(id) {
-                    item.field = field;
-                }
-                if field != previous_field {
-                    self.cancel_sample_pick();
-                }
-                ui.label(format!(
-                    "relative {}",
-                    format_offset_us(self.relative_offset(id).unwrap_or(0))
-                ));
-                ui.add_enabled_ui(movable, |ui| {
-                    let edit = ui.add(egui::TextEdit::singleline(&mut input).desired_width(110.0));
-                    if edit.changed()
-                        && let Some(item) = self.source_mut(id)
-                    {
-                        item.input.text = input.clone();
-                        match parse_offset_us(input.trim()).or_else(|_| {
-                            input
-                                .trim()
-                                .parse::<i64>()
-                                .map_err(|_| OffsetParseError::Number)
-                        }) {
-                            Ok(value) => {
-                                item.input.valid = true;
-                                item.draft_offset_us = value;
-                            }
-                            Err(_) => item.input.valid = false,
+                            components::color_swatch(ui, egui_trace_color(index), 10.0);
+                            let name = source_label(snapshot, id);
+                            ui.add(egui::Label::new(&name).truncate())
+                                .on_hover_text(name);
                         }
-                    }
-                    if ui.button("Reset").clicked() {
-                        let _ = self.reset_one(id);
+                        1 => {
+                            if ui
+                                .radio(self.active == Some(id), "")
+                                .on_hover_text("Set active target")
+                                .clicked()
+                            {
+                                let _ = self.set_active(id);
+                            }
+                        }
+                        2 => {
+                            if ui
+                                .radio(self.reference == id, "")
+                                .on_hover_text("Set reference source")
+                                .clicked()
+                            {
+                                let _ = self.set_reference(id);
+                            }
+                        }
+                        3 => self.source_search(ui, snapshot, id),
+                        4 => {
+                            let mut topic = self.sources[index].topic;
+                            let previous_topic = topic;
+                            egui::ComboBox::from_id_salt(("sync-topic", id.0))
+                                .width(ui.available_width())
+                                .truncate()
+                                .selected_text(topic.map_or_else(
+                                    || "Select topic".to_owned(),
+                                    |topic| topic_label(snapshot, topic),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    let candidates = available_topics(snapshot, id);
+                                    if candidates.is_empty() {
+                                        ui.weak(crate::ui::empty::no_items("topics"));
+                                    }
+                                    for candidate in candidates {
+                                        ui.selectable_value(
+                                            &mut topic,
+                                            Some(candidate),
+                                            topic_label(snapshot, candidate),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(previous_topic.map_or_else(
+                                    || "Select topic".into(),
+                                    |t| topic_label(snapshot, t),
+                                ));
+                            if topic != previous_topic
+                                && let Some(topic) = topic
+                            {
+                                let _ = self.set_topic(snapshot, id, topic);
+                            }
+                        }
+                        5 => {
+                            let item = &self.sources[index];
+                            let topic = item.topic;
+                            let previous_field = item.field;
+                            let mut field = previous_field;
+                            egui::ComboBox::from_id_salt(("sync-field", id.0))
+                                .width(ui.available_width())
+                                .truncate()
+                                .selected_text(field.map_or_else(
+                                    || "Select field".to_owned(),
+                                    |f| field_label(snapshot, f),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    let candidates = topic
+                                        .map(|topic| plottable_fields(snapshot, id, topic))
+                                        .unwrap_or_default();
+                                    if candidates.is_empty() {
+                                        ui.weak(crate::ui::empty::no_items("fields"));
+                                    }
+                                    for candidate in candidates {
+                                        ui.selectable_value(
+                                            &mut field,
+                                            Some(candidate),
+                                            field_label(snapshot, candidate),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(previous_field.map_or_else(
+                                    || "Select field".into(),
+                                    |f| field_label(snapshot, f),
+                                ));
+                            if field != previous_field {
+                                self.sources[index].field = field;
+                                self.cancel_sample_pick();
+                            }
+                        }
+                        6 => self.source_offset(ui, id),
+                        _ => unreachable!(),
                     }
                 });
             });
+        }
+    }
+
+    fn source_offset(&mut self, ui: &mut egui::Ui, id: SourceId) {
+        let mut input = self.source(id).unwrap().input.text.clone();
+        let movable = self.controls(id).movable;
+        ui.add_enabled_ui(movable, |ui| {
+            let width = ui.available_width() - 30.0 - ui.spacing().item_spacing.x;
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut input)
+                    .desired_width(width)
+                    .margin(egui::Margin::symmetric(6, 6)),
+            );
+            let hint = self.relative_offset(id).map_or_else(
+                || "Relative offset out of range".to_owned(),
+                |value| format!("Relative to reference: {}", format_offset_us(value)),
+            );
+            let edit = edit.on_hover_text(&hint).on_disabled_hover_text(hint);
+            if edit.changed()
+                && let Some(item) = self.source_mut(id)
+            {
+                item.input.text = input.clone();
+                match parse_offset_us(input.trim()).or_else(|_| {
+                    input
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| OffsetParseError::Number)
+                }) {
+                    Ok(value) => {
+                        item.input.valid = true;
+                        item.draft_offset_us = value;
+                    }
+                    Err(_) => item.input.valid = false,
+                }
+            }
+
+            if components::icon_button_sized(
+                ui,
+                icons::rotate_ccw(),
+                "Reset offset",
+                false,
+                egui::Vec2::splat(30.0),
+                egui::Vec2::splat(16.0),
+            )
+            .clicked()
+            {
+                let _ = self.reset_one(id);
+            }
+        });
+    }
+
+    fn source_search(&mut self, ui: &mut egui::Ui, snapshot: &StoreSnapshot, id: SourceId) {
+        let search = &mut self.source_mut(id).unwrap().search;
+        let search_response = ui.add(
+            egui::TextEdit::singleline(search)
+                .hint_text("Find topic/field…")
+                .desired_width(ui.available_width())
+                .margin(egui::Margin::symmetric(6, 6)),
+        );
+        let search_changed = search_response.changed();
+        let results = field_search_results(snapshot, id, search.trim());
+        let popup_id = search_response.id.with("results");
+        let set_open = if search.trim().is_empty() {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else if search_changed || search_response.clicked() || search_response.has_focus() {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else {
+            None
+        };
+        let highlight_id = search_response.id.with("highlight");
+        let mut selected = None;
+        egui::Popup::from_response(&search_response)
+            .id(popup_id)
+            .open_memory(set_open)
+            .width(280.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let mut highlighted = if search_changed {
+                    0
+                } else {
+                    ui.memory_mut(|memory| memory.data.get_temp::<usize>(highlight_id).unwrap_or(0))
+                };
+                if results.is_empty() {
+                    ui.weak(crate::ui::empty::no_matching("fields"));
+                    return;
+                }
+                highlighted = highlighted.min(results.len() - 1);
+                if ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                }) {
+                    highlighted = (highlighted + 1).min(results.len() - 1);
+                }
+                if ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                {
+                    highlighted = highlighted.saturating_sub(1);
+                }
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    selected = Some(results[highlighted].clone());
+                }
+                ui.memory_mut(|memory| memory.data.insert_temp(highlight_id, highlighted));
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (result_index, result) in results.iter().enumerate() {
+                            let response =
+                                ui.selectable_label(result_index == highlighted, &result.label);
+                            if result_index == highlighted {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.clicked() {
+                                selected = Some(result.clone());
+                            }
+                        }
+                    });
+            });
+        if let Some(result) = selected
+            && self.select_search_result(id, result).is_ok()
+        {
+            egui::Popup::close_id(ui.ctx(), popup_id);
         }
     }
 
