@@ -1107,6 +1107,7 @@ impl SyncWindow {
         let min_size = egui::vec2(720.0_f32.min(max_size.x), 480.0_f32.min(max_size.y));
         let default_size = egui::vec2(900.0_f32.min(max_size.x), 620.0_f32.min(max_size.y));
         egui::Window::new("Sync Sources")
+            .collapsible(false)
             .open(&mut requested_open)
             .default_size(default_size)
             .min_size(min_size)
