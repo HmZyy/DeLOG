@@ -295,6 +295,30 @@ fn automatic_methods_update_only_the_active_target() {
 }
 
 #[test]
+fn alignment_buttons_refit_after_updating_offsets_even_when_already_aligned() {
+    let snapshot = alignment_fixture();
+    for (method, end) in [
+        (AutoAlignMethod::FirstToFirst, 400),
+        (AutoAlignMethod::LastToLast, 400),
+        (AutoAlignMethod::BackToBack, 470),
+        (AutoAlignMethod::FirstChange, 400),
+    ] {
+        let mut sync = SyncWindow::open(&snapshot).unwrap();
+        let [_, target, other] = sync.included_ids().try_into().unwrap();
+        sync.set_included(other, false).unwrap();
+        sync.view = Some(ViewX::new(120, 130));
+        sync.align_and_begin_apply(&snapshot, method).unwrap();
+        assert_eq!(sync.view, Some(ViewX::new(100, end)), "{method:?}");
+
+        let applied = snapshot_with_offset(&snapshot, target, sync.draft_offset(target).unwrap());
+        sync.mark_applied(&applied);
+        sync.view = Some(ViewX::new(120, 130));
+        assert!(sync.align_and_begin_apply(&applied, method).is_none());
+        assert_eq!(sync.view, Some(ViewX::new(100, end)), "{method:?}");
+    }
+}
+
+#[test]
 fn automatic_methods_immediately_begin_applying_the_new_offset() {
     let snapshot = alignment_fixture();
     let mut sync = SyncWindow::open(&snapshot).unwrap();

@@ -975,7 +975,9 @@ impl SyncWindow {
         snapshot: &StoreSnapshot,
         method: AutoAlignMethod,
     ) -> Option<Vec<(SourceId, i64)>> {
-        self.align_active(snapshot, method).ok()?;
+        let alignment = self.align_active(snapshot, method);
+        self.fit_selected_plots(snapshot);
+        alignment.ok()?;
         let batch = self.apply_request(snapshot).ok()?;
         self.begin_apply(batch.clone(), snapshot.epoch);
         Some(batch)
@@ -1202,6 +1204,7 @@ impl SyncWindow {
                 .clicked()
             {
                 let _ = self.begin_sample_pick();
+                self.fit_selected_plots(snapshot);
             }
         });
         if let Some(message) = &self.alignment_error {
@@ -1627,6 +1630,9 @@ impl SyncWindow {
                     PickError::PairUnavailable => "The selected source pair is unavailable".into(),
                     PickError::UnexpectedSource => "Pick the requested source first".into(),
                 });
+            } else if self.picker.is_none() {
+                self.fit_selected_plots(snapshot);
+                ui.ctx().request_repaint();
             }
         } else if let Some(selected) = selected_source {
             let _ = self.set_active(selected);
